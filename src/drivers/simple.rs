@@ -42,6 +42,7 @@ enum Operation {
     End,
 }
 
+#[allow(dead_code)] // Fixme: make pickable at runtime
 pub struct SimpleDriver<'a>  {
     pub opts: &'a Opts
 }
