@@ -18,6 +18,7 @@
           rustfmt
           rust-analyzer
           pkg-config
+          acl
         ];
         RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
       };
