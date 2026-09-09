@@ -4,3 +4,5 @@ target
 bacon.toml
 \#*\#
 /.dir-locals.el
+result
+.direnv/
