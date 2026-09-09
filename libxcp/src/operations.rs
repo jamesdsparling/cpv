@@ -170,6 +170,8 @@ pub fn tree_walker(
     stats: Arc<dyn StatusUpdater>,
 ) -> Result<()> {
     debug!("Starting walk worker {:?}", thread::current().id());
+    let mut scanned_files = 0u64;
+    let mut scanned_bytes = 0u64;
 
     for source in sources {
         let sourcedir = source
@@ -218,6 +220,8 @@ pub fn tree_walker(
             match ft {
                 FileType::File => {
                     debug!("Send copy operation {from:?} to {target:?}");
+                    scanned_files += 1;
+                    scanned_bytes += meta.len();
                     stats.send(StatusUpdate::Size(meta.len()))?;
                     work_tx.send(Operation::Copy(from, target))?;
                 }
@@ -258,6 +262,7 @@ pub fn tree_walker(
         }
     }
     debug!("Walk-worker finished: {:?}", thread::current().id());
+    stats.send(StatusUpdate::ScanDone { files: scanned_files, bytes: scanned_bytes })?;
 
     Ok(())
 }

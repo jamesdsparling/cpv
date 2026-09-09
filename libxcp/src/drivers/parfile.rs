@@ -25,6 +25,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 use crate::config::Config;
 use crate::drivers::CopyDriver;
@@ -99,8 +100,18 @@ fn copy_worker(work: cbc::Receiver<Operation>, config: &Arc<Config>, updates: Ar
                 // copy_file() sends back its own updates, but we should
                 // send back any errors as they may have occurred
                 // before the copy started..
+                let size = from.metadata().map(|m| m.len()).unwrap_or(0);
+                updates.send(StatusUpdate::FileStart { path: from.clone(), size })?;
+                let started = Instant::now();
                 let r = CopyHandle::new(&from, &to, config)
                     .and_then(|hdl| hdl.copy_file(&updates));
+                if r.is_ok() {
+                    updates.send(StatusUpdate::FileEnd {
+                        path: from.clone(),
+                        size,
+                        elapsed: started.elapsed(),
+                    })?;
+                }
                 if let Err(e) = r {
                     updates.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
                     error!("Error copying: {from:?} -> {to:?}; aborting.");

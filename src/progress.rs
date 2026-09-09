@@ -14,6 +14,9 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+use std::path::Path;
+use std::time::Duration;
+
 use crate::options::Opts;
 
 use libxcp::errors::Result;
@@ -26,6 +29,12 @@ struct VisualBar {
 }
 
 pub trait ProgressBar {
+    /// The tree-scan has finished; totals are now final.
+    fn scan_done(&self, _files: u64, _bytes: u64) {}
+    /// A file copy is about to begin.
+    fn file_start(&self, _path: &Path, _size: u64) {}
+    /// A file copy has finished, with the time it took.
+    fn file_end(&self, _path: &Path, _size: u64, _elapsed: Duration) {}
     #[allow(unused)]
     fn set_size(&self, size: u64);
     fn inc_size(&self, size: u64);

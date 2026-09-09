@@ -170,6 +170,9 @@ fn main() -> Result<()> {
         match stat {
             StatusUpdate::Copied(v) => pb.inc(v),
             StatusUpdate::Size(v) => pb.inc_size(v),
+            StatusUpdate::ScanDone { files, bytes } => pb.scan_done(files, bytes),
+            StatusUpdate::FileStart { path, size } => pb.file_start(&path, size),
+            StatusUpdate::FileEnd { path, size, elapsed } => pb.file_end(&path, size, elapsed),
             StatusUpdate::Error(e) => {
                 // FIXME: Optional continue?
                 error!("Received error: {e}");

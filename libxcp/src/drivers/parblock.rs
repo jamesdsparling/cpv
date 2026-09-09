@@ -204,6 +204,8 @@ fn dispatch_worker(file_q: cbc::Receiver<Operation>, stats: &Arc<dyn StatusUpdat
         match op {
             Operation::Copy(from, to) => {
                 info!("Dispatch[{:?}]: Copy {:?} -> {:?}", thread::current().id(), from, to);
+                let size = from.metadata().map(|m| m.len()).unwrap_or(0);
+                stats.send(StatusUpdate::FileStart { path: from.clone(), size })?;
                 let r = queue_file_blocks(&from, &to, &copy_pool, stats, &config);
                 if let Err(e) = r {
                     stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;

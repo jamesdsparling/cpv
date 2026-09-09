@@ -24,8 +24,10 @@
 //! * [NoopUpdater]
 //! * [ChannelUpdater]
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use crossbeam_channel as cbc;
 
 use crate::config::Config;
@@ -39,6 +41,12 @@ pub enum StatusUpdate {
     Copied(u64),
     /// An update representing that this number of bytes will need to be copied.
     Size(u64),
+    /// The tree-scan has finished; totals are now final.
+    ScanDone { files: u64, bytes: u64 },
+    /// A file copy is about to begin.
+    FileStart { path: PathBuf, size: u64 },
+    /// A file copy has finished, with the wall-clock time it took.
+    FileEnd { path: PathBuf, size: u64, elapsed: Duration },
     /// An error during a copy operation.
     Error(XcpError)
 }
