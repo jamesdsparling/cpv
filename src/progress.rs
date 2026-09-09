@@ -14,9 +14,11 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+use std::io::IsTerminal;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::graph::GraphBar;
 use crate::options::Opts;
 
 use libxcp::errors::Result;
@@ -89,9 +91,13 @@ impl VisualBar {
 }
 
 pub fn create_bar(opts: &Opts, size: u64) -> Result<Box<dyn ProgressBar>> {
-    if opts.no_progress {
+    // The graph needs a real terminal; it queries the cursor position
+    // to anchor its viewport, which never answers on a pipe.
+    if opts.no_progress || !std::io::stdout().is_terminal() {
         Ok(Box::new(NoopBar {}))
-    } else {
+    } else if opts.classic {
         Ok(Box::new(VisualBar::new(size)?))
+    } else {
+        Ok(Box::new(GraphBar::new(opts.style)?))
     }
 }

@@ -118,6 +118,17 @@ pub struct Opts {
     #[arg(long, default_value = "parfile")]
     pub driver: Drivers,
 
+    /// Progress display style.
+    ///
+    /// 'a' is compact, 'b' minimal, 'c' detailed, 'd' adds a separate
+    /// progress bar, and 'full' fills the terminal.
+    #[arg(long, value_enum, default_value = "a")]
+    pub style: crate::graph::GraphStyle,
+
+    /// Use the classic single-line progress bar.
+    #[arg(long)]
+    pub classic: bool,
+
     /// Target should not be a directory.
     ///
     /// Analogous to cp's no-target-directory. Expected behavior is that when
