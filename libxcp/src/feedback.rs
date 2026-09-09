@@ -57,6 +57,7 @@ pub struct ChannelUpdater {
     chan_rx: cbc::Receiver<StatusUpdate>,
     config: Arc<Config>,
     sent: AtomicU64,
+    reported: AtomicU64,
 }
 
 impl ChannelUpdater {
@@ -68,6 +69,7 @@ impl ChannelUpdater {
             chan_rx,
             config: config.clone(),
             sent: AtomicU64::new(0),
+            reported: AtomicU64::new(0),
         }
     }
 
@@ -92,16 +94,33 @@ impl StatusUpdater for ChannelUpdater {
     // Wrapper around channel-send that groups updates together
     fn send(&self, update: StatusUpdate) -> Result<()> {
         if let StatusUpdate::Copied(bytes) = update {
-            // Avoid saturating the queue with small writes
+            // Avoid saturating the queue with small writes. Forward the
+            // whole delta accumulated since the last send, otherwise
+            // everything below block_size is dropped from the count.
             let bsize = self.config.block_size;
             let prev_written = self.sent.fetch_add(bytes, Ordering::Relaxed);
-            if ((prev_written + bytes) / bsize) > (prev_written / bsize) {
-                self.chan_tx.send(update)?;
+            let written = prev_written + bytes;
+            if (written / bsize) > (prev_written / bsize) {
+                let last = self.reported.fetch_max(written, Ordering::Relaxed);
+                if written > last {
+                    self.chan_tx.send(StatusUpdate::Copied(written - last))?;
+                }
             }
         } else {
             self.chan_tx.send(update)?;
         }
         Ok(())
+    }
+}
+
+impl Drop for ChannelUpdater {
+    // Flush any sub-block remainder that the batching above held back.
+    fn drop(&mut self) {
+        let written = self.sent.load(Ordering::Relaxed);
+        let last = self.reported.fetch_max(written, Ordering::Relaxed);
+        if written > last {
+            let _ = self.chan_tx.send(StatusUpdate::Copied(written - last));
+        }
     }
 }
 
