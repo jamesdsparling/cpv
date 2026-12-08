@@ -32,7 +32,7 @@ use crate::control::{is_cancelled_error, JobControl};
 use crate::drivers::{collect_join, CopyDriver};
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
-use crate::operations::{backup_existing, CopyHandle, Operation, tree_walker};
+use crate::operations::{backup_existing, replace_link_target, CopyHandle, Operation, tree_walker};
 
 // ********************************************************************** //
 
@@ -142,9 +142,7 @@ fn copy_worker(
 
             Operation::Link(from, to) => {
                 info!("Worker[{:?}]: Symlink {:?} -> {:?}", thread::current().id(), from, to);
-                if config.conflict == Conflict::Backup {
-                    backup_existing(&to, config)?;
-                }
+                replace_link_target(&to, config)?;
                 let _r = symlink(&from, &to);
             }
 

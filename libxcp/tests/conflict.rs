@@ -168,10 +168,32 @@ fn skip_identical_compares_symlinks() {
         symlink("b", t.src.join("moved")).unwrap();
         symlink("c", t.out.join("moved")).unwrap();
 
-        let (_r, events) = run(drv, Conflict::SkipIdentical, &t.src, &t.dest);
-        let s = skipped(&events);
-        assert!(s.contains(&(t.src.join("same"), SkipReason::Identical)));
-        assert!(!s.iter().any(|(p, _)| *p == t.src.join("moved")));
+        let (r, events) = run(drv, Conflict::SkipIdentical, &t.src, &t.dest);
+        r.unwrap();
+        assert_eq!(skipped(&events), vec![
+            (t.src.join("b"), SkipReason::Identical),
+            (t.src.join("same"), SkipReason::Identical),
+        ]);
+        assert_eq!(fs::read_link(t.out.join("same")).unwrap(), Path::new("a"));
+        assert_eq!(fs::read_link(t.out.join("moved")).unwrap(), Path::new("b"));
+    }
+}
+
+#[test]
+fn overwrite_replaces_symlinks() {
+    for drv in drivers() {
+        let t = tree();
+        symlink("b", t.src.join("moved")).unwrap();
+        symlink("c", t.out.join("moved")).unwrap();
+        // A dangling destination link is replaced too.
+        symlink("a", t.src.join("dangling")).unwrap();
+        symlink("missing", t.out.join("dangling")).unwrap();
+
+        let (r, events) = run(drv, Conflict::Overwrite, &t.src, &t.dest);
+        r.unwrap();
+        assert!(skipped(&events).is_empty());
+        assert_eq!(fs::read_link(t.out.join("moved")).unwrap(), Path::new("b"));
+        assert_eq!(fs::read_link(t.out.join("dangling")).unwrap(), Path::new("a"));
     }
 }
 

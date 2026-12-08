@@ -37,7 +37,7 @@ use crate::control::JobControl;
 use crate::drivers::{collect_join, CopyDriver};
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
-use crate::operations::{backup_existing, CopyHandle, Operation, tree_walker};
+use crate::operations::{backup_existing, replace_link_target, CopyHandle, Operation, tree_walker};
 use libfs::{copy_file_offset, map_extents, merge_extents, probably_sparse};
 
 // ********************************************************************** //
@@ -245,9 +245,7 @@ fn dispatch_worker(
             // Inline the following operations as the should be near-instant.
             Operation::Link(from, to) => {
                 info!("Dispatch[{:?}]: Symlink {:?} -> {:?}", thread::current().id(), from, to);
-                if config.conflict == Conflict::Backup {
-                    backup_existing(&to, &config)?;
-                }
+                replace_link_target(&to, &config)?;
                 let r = symlink(&from, &to);
                 if let Err(e) = r {
                     stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
