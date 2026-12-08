@@ -72,24 +72,63 @@ pub trait CopyDriver {
     ) -> Result<()>;
 }
 
-/// Collect the result of a joined driver thread. An error that should
-/// end the copy at once is returned as before. A cancel is recorded in
-/// `cancelled` instead, so the caller still joins its other threads
-/// (which remove their partial files) before it returns
-/// [XcpError::Cancelled]; errors after a cancel are ignored.
+/// Collect the result of a joined driver thread. Without a cancel, an
+/// error (or a panic) is returned at once, as before. Once the job is
+/// cancelled, any error, whether `Cancelled` or another one raised
+/// while stopping, is recorded in `cancelled` instead, so the caller
+/// still joins its other threads (which remove their partial files)
+/// before it returns [XcpError::Cancelled].
 pub(crate) fn collect_join(
     joined: thread::Result<Result<()>>,
     msg: &str,
+    control: &JobControl,
     cancelled: &mut bool,
 ) -> Result<()> {
-    let r = joined.map_err(|_| XcpError::CopyError(msg.to_string()))?;
+    let r = match joined {
+        Ok(r) => r,
+        Err(_) => Err(XcpError::CopyError(msg.to_string()).into()),
+    };
     match r {
-        Err(e) if is_cancelled_error(&e) => {
+        Ok(()) => Ok(()),
+        Err(e) if *cancelled || control.is_cancelled() || is_cancelled_error(&e) => {
             *cancelled = true;
             Ok(())
         }
-        Err(_) if *cancelled => Ok(()),
-        r => r,
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn other_error() -> thread::Result<Result<()>> {
+        Ok(Err(XcpError::CopyError("No space left on device".to_string()).into()))
+    }
+
+    #[test]
+    fn error_without_cancel_returns_at_once() {
+        let control = JobControl::new();
+        let mut cancelled = false;
+        assert!(collect_join(other_error(), "msg", &control, &mut cancelled).is_err());
+        assert!(!cancelled);
+        assert!(collect_join(Err(Box::new("panic")), "msg", &control, &mut cancelled).is_err());
+        assert!(!cancelled);
+    }
+
+    #[test]
+    fn error_during_cancel_takes_cancel_path() {
+        // Worker 1 fails with a real error while the job is being
+        // cancelled, worker 2 returns Cancelled: both must be joined.
+        let control = JobControl::new();
+        control.cancel();
+        let mut cancelled = false;
+        assert!(collect_join(other_error(), "msg", &control, &mut cancelled).is_ok());
+        assert!(cancelled);
+        let worker2: thread::Result<Result<()>> = Ok(Err(XcpError::Cancelled.into()));
+        assert!(collect_join(worker2, "msg", &control, &mut cancelled).is_ok());
+        assert!(collect_join(Err(Box::new("panic")), "msg", &control, &mut cancelled).is_ok());
+        assert!(cancelled);
     }
 }
 

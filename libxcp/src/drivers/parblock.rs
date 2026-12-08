@@ -109,8 +109,8 @@ impl CopyDriver for Driver {
         };
 
         let mut cancelled = false;
-        collect_join(walk_worker.join(), "Error walking copy tree", &mut cancelled)?;
-        collect_join(dispatcher.join(), "Error dispatching copy operation", &mut cancelled)?;
+        collect_join(walk_worker.join(), "Error walking copy tree", &control, &mut cancelled)?;
+        collect_join(dispatcher.join(), "Error dispatching copy operation", &control, &mut cancelled)?;
 
         if cancelled {
             return Err(XcpError::Cancelled.into());

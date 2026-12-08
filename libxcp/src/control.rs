@@ -23,6 +23,10 @@
 //! copy at the same points until [JobControl::resume()] or
 //! [JobControl::cancel()] is called.
 //!
+//! A cancel that arrives after the last block was written but before
+//! the copy returned may still report [XcpError::Cancelled] with
+//! nothing removed (all files complete).
+//!
 //! A `JobControl` is cheap to clone; all clones control the same job.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};

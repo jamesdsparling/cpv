@@ -85,9 +85,9 @@ impl CopyDriver for Driver {
         }
 
         let mut cancelled = false;
-        collect_join(walk_worker.join(), "Error walking copy tree", &mut cancelled)?;
+        collect_join(walk_worker.join(), "Error walking copy tree", &control, &mut cancelled)?;
         for handle in joins {
-            collect_join(handle.join(), "Error during copy operation", &mut cancelled)?;
+            collect_join(handle.join(), "Error during copy operation", &control, &mut cancelled)?;
         }
 
         if cancelled {
