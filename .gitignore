@@ -6,3 +6,6 @@ bacon.toml
 /.dir-locals.el
 result
 .direnv/
+/.worktrees/
+/.team/
+/.review/
