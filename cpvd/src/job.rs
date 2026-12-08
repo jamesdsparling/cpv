@@ -1,0 +1,590 @@
+//! One job: its summary, its history writer, its live subscribers and its copy run.
+//!
+//! Every event goes through [`Job`]'s lock: it is numbered, timed, applied to the summary,
+//! appended to the history and sent to the subscribers in one step, so a subscriber that
+//! registers under the same lock (after flushing the history) sees each event exactly once,
+//! from the file or from its channel.
+
+use std::collections::VecDeque;
+use std::io;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use cpv_proto::history::HistoryWriter;
+use cpv_proto::{Conflict, Driver, Event, EventKind, JobId, JobSpec, JobState, JobSummary, Reflink};
+use crossbeam_channel as cbc;
+use libxcp::config::{Backup, Config};
+use libxcp::control::{JobControl, is_cancelled_error};
+use libxcp::drivers::{Drivers, load_driver};
+use libxcp::errors::Result as XcpResult;
+use libxcp::feedback::{StatusUpdate, StatusUpdater};
+use log::{error, info, warn};
+
+use crate::store::{Store, history_tail};
+use crate::time;
+
+/// How often a `progress` event is written while bytes move: the graph's `SAMPLE_INTERVAL`.
+pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+/// libxcp block size for daemon jobs: the granularity of progress, pause and cancel.
+pub const BLOCK_SIZE: u64 = 1024 * 1024;
+/// The window the reported speed is averaged over.
+const SPEED_WINDOW: Duration = Duration::from_secs(3);
+
+pub struct Job {
+    pub id: JobId,
+    /// The device of the destination (or of its nearest existing ancestor): jobs to the same
+    /// device run one at a time.
+    pub dev: u64,
+    dir: PathBuf,
+    store: Store,
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    summary: JobSummary,
+    /// Open while the job's history can grow: queued, running or paused.
+    writer: Option<HistoryWriter>,
+    next_seq: u64,
+    /// `t` of the run so far, for a run resumed after an interruption.
+    t_base: u64,
+    run_start: Option<Instant>,
+    subscribers: Vec<mpsc::Sender<Event>>,
+    control: Option<JobControl>,
+}
+
+/// What [`Job::subscribe`] hands the connection: replay the history file up to `upto`
+/// (everything when `None`), then follow `live` if there is one.
+pub struct Subscription {
+    pub dir: PathBuf,
+    pub upto: Option<u64>,
+    pub live: Option<mpsc::Receiver<Event>>,
+}
+
+impl Job {
+    /// Creates a new queued job: its directory, its first events and its `job.json`.
+    pub fn create(store: &Store, id: JobId, spec: JobSpec, dev: u64) -> io::Result<Arc<Job>> {
+        let dir = store.create_job_dir(&id)?;
+        let created = time::rfc3339(time::now_secs());
+        let summary = new_summary(id.clone(), spec.clone(), created.clone());
+        let job = Job::new(store, summary, dev);
+        {
+            let mut inner = job.lock();
+            inner.writer = Some(HistoryWriter::open(&dir)?);
+            job.emit(&mut inner, EventKind::Job { id, spec, created });
+            job.set_state_locked(&mut inner, JobState::Queued);
+        }
+        Ok(Arc::new(job))
+    }
+
+    /// A job loaded from its `job.json`, history closed.
+    pub fn load(store: &Store, summary: JobSummary, dev: u64) -> Arc<Job> {
+        Arc::new(Job::new(store, summary, dev))
+    }
+
+    fn new(store: &Store, summary: JobSummary, dev: u64) -> Job {
+        Job {
+            id: summary.id.clone(),
+            dev,
+            dir: store.job_dir(&summary.id),
+            store: store.clone(),
+            inner: Mutex::new(Inner {
+                summary,
+                writer: None,
+                next_seq: 0,
+                t_base: 0,
+                run_start: None,
+                subscribers: Vec::new(),
+                control: None,
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn summary(&self) -> JobSummary {
+        self.lock().summary.clone()
+    }
+
+    pub fn state(&self) -> JobState {
+        self.lock().summary.state
+    }
+
+    pub fn spec(&self) -> JobSpec {
+        self.lock().summary.spec.clone()
+    }
+
+    /// Opens the history for appending again (a job loaded from disk), continuing its
+    /// numbering and its clock.
+    pub fn reopen(&self) -> io::Result<()> {
+        let mut inner = self.lock();
+        if inner.writer.is_none() {
+            self.reopen_locked(&mut inner)?;
+            inner.run_start = None;
+        }
+        Ok(())
+    }
+
+    /// A job found running or paused at daemon start: the daemon stopped under it. Records
+    /// `interrupted`. The history stays uncompressed, as it may be appended to on resume.
+    pub fn mark_interrupted(&self) -> io::Result<()> {
+        self.reopen()?;
+        let mut inner = self.lock();
+        inner.summary.speed = None;
+        inner.summary.eta = None;
+        self.set_state_locked(&mut inner, JobState::Interrupted);
+        inner.writer = None;
+        Ok(())
+    }
+
+    /// `resume` of an interrupted job: queue it again with `conflict=skip-identical`, so files
+    /// finished before the interruption are not copied twice and the partial one is redone.
+    pub fn requeue_interrupted(&self) -> io::Result<()> {
+        self.reopen()?;
+        let mut inner = self.lock();
+        inner.summary.spec.options.conflict = Conflict::SkipIdentical;
+        inner.summary.ended = None;
+        self.set_state_locked(&mut inner, JobState::Queued);
+        Ok(())
+    }
+
+    /// Ends a job that never ran or whose run is over: records the final state, compresses the
+    /// history and ends every subscription.
+    pub fn finish(&self, state: JobState) {
+        debug_assert!(state.is_ended() && state != JobState::Interrupted);
+        let mut inner = self.lock();
+        if inner.writer.is_none()
+            && let Err(e) = self.reopen_locked(&mut inner)
+        {
+            warn!("Job {}: cannot reopen history: {e}", self.id);
+        }
+        inner.control = None;
+        inner.run_start = None;
+        inner.summary.speed = None;
+        inner.summary.eta = None;
+        self.set_state_locked(&mut inner, state);
+        inner.subscribers.clear();
+        if let Some(w) = inner.writer.take()
+            && let Err(e) = w.finish()
+        {
+            error!("Job {}: cannot compress history: {e}", self.id);
+        }
+    }
+
+    fn reopen_locked(&self, inner: &mut Inner) -> io::Result<()> {
+        let (next_seq, last_t) = history_tail(&self.dir)?;
+        inner.writer = Some(HistoryWriter::open(&self.dir)?);
+        inner.next_seq = next_seq;
+        inner.t_base = last_t;
+        Ok(())
+    }
+
+    /// Pauses a running job.
+    pub fn pause(&self) -> Result<(), String> {
+        let mut inner = self.lock();
+        match (inner.summary.state, inner.control.clone()) {
+            (JobState::Running | JobState::Scanning, Some(c)) => {
+                c.pause();
+                inner.summary.speed = None;
+                inner.summary.eta = None;
+                self.set_state_locked(&mut inner, JobState::Paused);
+                Ok(())
+            }
+            (state, _) => Err(format!("job {} is {}, not running", self.id, state_name(state))),
+        }
+    }
+
+    /// Lets a paused job go on. (An interrupted job is resumed by the daemon, which queues it.)
+    pub fn resume_paused(&self) -> Result<(), String> {
+        let mut inner = self.lock();
+        match (inner.summary.state, inner.control.clone()) {
+            (JobState::Paused, Some(c)) => {
+                c.resume();
+                self.set_state_locked(&mut inner, JobState::Running);
+                Ok(())
+            }
+            (state, _) => Err(format!("job {} is {}, not paused", self.id, state_name(state))),
+        }
+    }
+
+    /// Cancels a running or paused job. Its run ends it as `cancelled`.
+    pub fn cancel_run(&self) -> Result<(), String> {
+        match self.lock().control.clone() {
+            Some(c) => {
+                c.cancel();
+                Ok(())
+            }
+            None => Err(format!("job {} is not running", self.id)),
+        }
+    }
+
+    /// Registers a subscriber. Events before the returned `upto` are in the history file
+    /// (flushed here); later ones arrive on `live`.
+    pub fn subscribe(&self) -> io::Result<Subscription> {
+        let mut inner = self.lock();
+        let Some(writer) = inner.writer.as_mut() else {
+            return Ok(Subscription { dir: self.dir.clone(), upto: None, live: None });
+        };
+        writer.flush()?;
+        let (tx, rx) = mpsc::channel();
+        inner.subscribers.push(tx);
+        Ok(Subscription { dir: self.dir.clone(), upto: Some(inner.next_seq), live: Some(rx) })
+    }
+
+    fn now_t(inner: &Inner) -> u64 {
+        inner.t_base + inner.run_start.map_or(0, |s| s.elapsed().as_millis() as u64)
+    }
+
+    /// Numbers, times, records and broadcasts one event.
+    fn emit(&self, inner: &mut Inner, kind: EventKind) {
+        apply(&mut inner.summary, &kind);
+        let ev = Event::new(inner.next_seq, Self::now_t(inner), kind);
+        inner.next_seq += 1;
+        if let Some(w) = inner.writer.as_mut()
+            && let Err(e) = w.append(&ev)
+        {
+            error!("Job {}: cannot write history: {e}", self.id);
+        }
+        inner.subscribers.retain(|s| s.send(ev.clone()).is_ok());
+    }
+
+    fn set_state_locked(&self, inner: &mut Inner, state: JobState) {
+        let now = time::rfc3339(time::now_secs());
+        match state {
+            JobState::Running | JobState::Scanning | JobState::Paused => {
+                if inner.summary.started.is_none() {
+                    inner.summary.started = Some(now);
+                }
+            }
+            s if s.is_ended() => inner.summary.ended = Some(now),
+            _ => {}
+        }
+        self.emit(inner, EventKind::State { state });
+        if let Some(w) = inner.writer.as_mut()
+            && let Err(e) = w.flush()
+        {
+            error!("Job {}: cannot write history: {e}", self.id);
+        }
+        if let Err(e) = self.store.write_summary(&inner.summary) {
+            error!("Job {}: cannot write summary: {e}", self.id);
+        }
+    }
+
+    fn begin_run(&self, control: JobControl, paused: bool) {
+        let mut inner = self.lock();
+        let s = &mut inner.summary;
+        s.files_total = None;
+        s.bytes_total = None;
+        s.files_done = 0;
+        s.bytes_done = 0;
+        s.skipped = 0;
+        s.errors = 0;
+        inner.run_start = Some(Instant::now());
+        inner.control = Some(control);
+        self.set_state_locked(&mut inner, if paused { JobState::Paused } else { JobState::Running });
+    }
+
+    fn record(&self, kind: EventKind) {
+        let mut inner = self.lock();
+        self.emit(&mut inner, kind);
+    }
+
+    fn record_progress(&self, bytes: u64, total: u64, files_done: u64, speed: Option<u64>) {
+        let mut inner = self.lock();
+        if inner.summary.state == JobState::Running {
+            inner.summary.speed = speed;
+            inner.summary.eta = match (speed, inner.summary.bytes_total) {
+                (Some(s), Some(t)) if s > 0 => Some(t.saturating_sub(bytes).div_ceil(s)),
+                _ => None,
+            };
+        }
+        self.emit(&mut inner, EventKind::Progress { bytes, total, files_done });
+    }
+}
+
+fn new_summary(id: JobId, spec: JobSpec, created: String) -> JobSummary {
+    JobSummary {
+        id,
+        spec,
+        state: JobState::Queued,
+        files_total: None,
+        bytes_total: None,
+        files_done: 0,
+        bytes_done: 0,
+        skipped: 0,
+        errors: 0,
+        speed: None,
+        eta: None,
+        created,
+        started: None,
+        ended: None,
+    }
+}
+
+/// Applies an event to the summary.
+fn apply(s: &mut JobSummary, kind: &EventKind) {
+    match kind {
+        EventKind::State { state } => s.state = *state,
+        EventKind::Progress { bytes, files_done, .. } => {
+            s.bytes_done = *bytes;
+            s.files_done = *files_done;
+        }
+        EventKind::ScanDone { files, bytes } => {
+            s.files_total = Some(*files);
+            s.bytes_total = Some(*bytes);
+        }
+        EventKind::Skipped { .. } => s.skipped += 1,
+        EventKind::Error { .. } => s.errors += 1,
+        EventKind::Job { .. }
+        | EventKind::FileStart { .. }
+        | EventKind::FileEnd { .. }
+        | EventKind::Unknown => {}
+    }
+}
+
+pub fn state_name(state: JobState) -> &'static str {
+    match state {
+        JobState::Queued => "queued",
+        JobState::Scanning => "scanning",
+        JobState::Running => "running",
+        JobState::Paused => "paused",
+        JobState::Completed => "completed",
+        JobState::Failed => "failed",
+        JobState::Cancelled => "cancelled",
+        JobState::Interrupted => "interrupted",
+    }
+}
+
+/// The libxcp configuration for a job's options.
+pub fn xcp_config(opts: &cpv_proto::Options) -> Result<Config, String> {
+    let mut config = Config {
+        workers: 0,
+        block_size: BLOCK_SIZE,
+        fsync: opts.fsync,
+        reflink: match opts.reflink {
+            Reflink::Auto => libxcp::config::Reflink::Auto,
+            Reflink::Always => libxcp::config::Reflink::Always,
+            Reflink::Never => libxcp::config::Reflink::Never,
+        },
+        ..Config::default()
+    };
+    match opts.conflict {
+        Conflict::Overwrite => {}
+        Conflict::Abort => config.no_clobber = true,
+        Conflict::Backup => config.backup = Backup::Numbered,
+        Conflict::Skip | Conflict::SkipIdentical => {
+            return Err("conflict policies skip and skip-identical are not supported yet".into());
+        }
+    }
+    Ok(config)
+}
+
+fn xcp_driver(driver: Driver) -> Drivers {
+    match driver {
+        Driver::ParFile => Drivers::ParFile,
+        Driver::ParBlock => Drivers::ParBlock,
+    }
+}
+
+/// Forwards libxcp's updates, unbatched, to the job's recorder.
+struct Forward(cbc::Sender<StatusUpdate>);
+
+impl StatusUpdater for Forward {
+    fn send(&self, update: StatusUpdate) -> XcpResult<()> {
+        // The recorder outlives the copy; a send can only fail if it panicked.
+        let _ = self.0.send(update);
+        Ok(())
+    }
+}
+
+/// Runs the job on its own threads: the copy, and the recorder that turns libxcp's updates
+/// into events. `on_end` is called once the job has ended (its final state recorded).
+pub fn run(job: Arc<Job>, start_paused: bool, on_end: impl FnOnce() + Send + 'static) {
+    let name = format!("job-{}", job.id);
+    let spawned = thread::Builder::new().name(name).spawn(move || {
+        let state = run_job(&job, start_paused);
+        info!("Job {} ended {}", job.id, state_name(state));
+        job.finish(state);
+        on_end();
+    });
+    if let Err(e) = spawned {
+        error!("Cannot start a job thread: {e}");
+    }
+}
+
+fn run_job(job: &Arc<Job>, start_paused: bool) -> JobState {
+    let spec = job.spec();
+    let control = JobControl::new();
+    if start_paused {
+        control.pause();
+    }
+    job.begin_run(control.clone(), start_paused);
+    info!("Job {} started: {:?} -> {:?}", job.id, spec.sources, spec.dest);
+
+    let driver = xcp_config(&spec.options)
+        .map(Arc::new)
+        .and_then(|c| load_driver(xcp_driver(spec.options.driver), &c).map_err(|e| e.to_string()));
+    let driver = match driver {
+        Ok(d) => d,
+        Err(msg) => {
+            job.record(EventKind::Error { path: None, msg });
+            return JobState::Failed;
+        }
+    };
+
+    let (tx, rx) = cbc::unbounded();
+    let copy = {
+        let (sources, dest) = (spec.sources.clone(), spec.dest.clone());
+        let stats: Arc<dyn StatusUpdater> = Arc::new(Forward(tx));
+        thread::spawn(move || driver.copy_with_control(sources, &dest, stats, control))
+    };
+
+    let mut rec = Recorder::new(job.clone());
+    loop {
+        match rx.recv_timeout(rec.until_tick()) {
+            Ok(update) => rec.update(update),
+            Err(cbc::RecvTimeoutError::Timeout) => {
+                if copy.is_finished() {
+                    rx.try_iter().for_each(|u| rec.update(u));
+                    break;
+                }
+            }
+            Err(cbc::RecvTimeoutError::Disconnected) => break,
+        }
+        rec.tick(false);
+    }
+    rec.tick(true);
+
+    let result = copy.join().unwrap_or_else(|_| Err(anyhow::anyhow!("copy thread panicked")));
+    match result {
+        Ok(()) => JobState::Completed,
+        Err(e) if is_cancelled_error(&e) => JobState::Cancelled,
+        Err(e) => {
+            // A per-file error has already been recorded as it happened; libxcp then stops.
+            if rec.errors == 0 {
+                job.record(EventKind::Error { path: None, msg: e.to_string() });
+            }
+            JobState::Failed
+        }
+    }
+}
+
+/// Accumulates libxcp's raw byte counts and writes them as `progress` every 50 ms.
+struct Recorder {
+    job: Arc<Job>,
+    bytes: u64,
+    total: u64,
+    files_done: u64,
+    errors: u64,
+    last_tick: Instant,
+    /// Values of the last `progress` written.
+    written: (u64, u64, u64),
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl Recorder {
+    fn new(job: Arc<Job>) -> Recorder {
+        Recorder {
+            job,
+            bytes: 0,
+            total: 0,
+            files_done: 0,
+            errors: 0,
+            last_tick: Instant::now(),
+            written: (0, 0, 0),
+            samples: VecDeque::new(),
+        }
+    }
+
+    fn until_tick(&self) -> Duration {
+        PROGRESS_INTERVAL.saturating_sub(self.last_tick.elapsed())
+    }
+
+    fn update(&mut self, update: StatusUpdate) {
+        match update {
+            StatusUpdate::Copied(n) => self.bytes += n,
+            StatusUpdate::Size(n) => self.total += n,
+            StatusUpdate::ScanDone { files, bytes } => {
+                self.job.record(EventKind::ScanDone { files, bytes })
+            }
+            StatusUpdate::FileStart { path, size } => {
+                self.job.record(EventKind::FileStart { path, size })
+            }
+            StatusUpdate::FileEnd { path, size, elapsed } => {
+                self.files_done += 1;
+                let elapsed_ms = elapsed.as_millis() as u64;
+                self.job.record(EventKind::FileEnd { path, size, elapsed_ms });
+            }
+            StatusUpdate::Error(e) => {
+                self.errors += 1;
+                self.job.record(EventKind::Error { path: None, msg: e.to_string() });
+            }
+        }
+    }
+
+    /// Writes a `progress` event if the interval has passed (or `force`) and something changed.
+    fn tick(&mut self, force: bool) {
+        if !force && self.last_tick.elapsed() < PROGRESS_INTERVAL {
+            return;
+        }
+        let now = Instant::now();
+        self.last_tick = now;
+        let values = (self.bytes, self.total, self.files_done);
+        if values == self.written {
+            return;
+        }
+        self.written = values;
+        self.samples.push_back((now, self.bytes));
+        while self.samples.len() > 2
+            && now.duration_since(self.samples[0].0) > SPEED_WINDOW
+        {
+            self.samples.pop_front();
+        }
+        let speed = self.samples.front().and_then(|&(t0, b0)| {
+            let dt = now.duration_since(t0).as_secs_f64();
+            (dt > 0.0).then(|| ((self.bytes - b0) as f64 / dt) as u64)
+        });
+        self.job.record_progress(self.bytes, self.total, self.files_done, speed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_mapping() {
+        let opts = |conflict| cpv_proto::Options { conflict, ..Default::default() };
+        let c = xcp_config(&opts(Conflict::Overwrite)).unwrap();
+        assert!(!c.no_clobber);
+        assert_eq!(c.backup, Backup::None);
+        assert_eq!(c.block_size, BLOCK_SIZE);
+        assert!(xcp_config(&opts(Conflict::Abort)).unwrap().no_clobber);
+        assert_eq!(xcp_config(&opts(Conflict::Backup)).unwrap().backup, Backup::Numbered);
+    }
+
+    #[test]
+    fn summary_follows_events() {
+        let spec = JobSpec {
+            mode: Default::default(),
+            sources: vec!["/a".into()],
+            dest: "/b".into(),
+            options: Default::default(),
+            origin: None,
+        };
+        let mut s = new_summary(JobId::new(20261208, 1), spec, "x".into());
+        apply(&mut s, &EventKind::State { state: JobState::Running });
+        apply(&mut s, &EventKind::Progress { bytes: 10, total: 20, files_done: 1 });
+        apply(&mut s, &EventKind::ScanDone { files: 2, bytes: 20 });
+        apply(&mut s, &EventKind::Skipped { path: "/a/x".into(), reason: "exists".into() });
+        apply(&mut s, &EventKind::Error { path: None, msg: "bad".into() });
+        assert_eq!(s.state, JobState::Running);
+        assert_eq!((s.bytes_done, s.files_done), (10, 1));
+        assert_eq!((s.files_total, s.bytes_total), (Some(2), Some(20)));
+        assert_eq!((s.skipped, s.errors), (1, 1));
+    }
+}

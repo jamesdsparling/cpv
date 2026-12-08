@@ -1,0 +1,23 @@
+[package]
+name = "cpvd"
+description = "Copy daemon: runs cpv copy jobs on libxcp so they outlive the program that started them."
+version = "0.1.0"
+rust-version = "1.88.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1.0.102"
+clap = { version = "4.6.1", features = ["derive"] }
+cpv-proto = { path = "../cpv-proto" }
+crossbeam-channel = "0.5.15"
+libxcp = { version = "0.24.5", path = "../libxcp" }
+log = "0.4.33"
+rustix = { version = "1.1.4", features = ["net", "process"] }
+serde = "1.0.228"
+serde_json = "1.0.157"
+simplelog = "0.12.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"

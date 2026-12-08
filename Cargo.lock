@@ -326,6 +326,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpvd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "cpv-proto",
+ "crossbeam-channel",
+ "libxcp",
+ "log",
+ "rustix",
+ "serde",
+ "serde_json",
+ "simplelog",
+ "tempfile",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

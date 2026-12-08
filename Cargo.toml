@@ -4,6 +4,7 @@ members = [
     "libxcp",
     "libfs",
     "cpv-proto",
+    "cpvd",
 ]
 default-members = [".", "libfs"]
 resolver = "2"
