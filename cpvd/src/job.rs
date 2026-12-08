@@ -261,11 +261,12 @@ impl Job {
     fn set_state_locked(&self, inner: &mut Inner, state: JobState) {
         let now = time::rfc3339(time::now_secs());
         match state {
-            JobState::Running | JobState::Scanning | JobState::Paused => {
-                if inner.summary.started.is_none() {
-                    inner.summary.started = Some(now);
-                }
+            JobState::Running | JobState::Scanning | JobState::Paused
+                if inner.summary.started.is_none() =>
+            {
+                inner.summary.started = Some(now);
             }
+            JobState::Running | JobState::Scanning | JobState::Paused => {}
             s if s.is_ended() => inner.summary.ended = Some(now),
             _ => {}
         }
