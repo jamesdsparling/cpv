@@ -174,6 +174,7 @@ fn main() -> Result<()> {
             StatusUpdate::ScanDone { files, bytes } => pb.scan_done(files, bytes),
             StatusUpdate::FileStart { path, size } => pb.file_start(&path, size),
             StatusUpdate::FileEnd { path, size, elapsed } => pb.file_end(&path, size, elapsed),
+            StatusUpdate::Skipped { path, reason } => info!("Skipped {path:?} ({reason:?})"),
             StatusUpdate::Error(e) => {
                 // FIXME: Optional continue?
                 error!("Received error: {e}");
