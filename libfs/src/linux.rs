@@ -807,7 +807,7 @@ mod tests {
             write!(fd, "{data}")?;
         }
 
-        let acl = AclEntry::allow_user("mail", Perm::READ, None);
+        let acl = AclEntry::allow_user("root", Perm::READ, None);
 
         let mut from_acl = getfacl(&from, None)?;
         from_acl.push(acl.clone());
