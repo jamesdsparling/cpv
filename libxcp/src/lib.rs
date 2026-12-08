@@ -60,6 +60,15 @@
 //!             StatusUpdate::Size(v) => {
 //!                 println!("Size update: {}", v);
 //!             },
+//!             StatusUpdate::ScanDone { files, bytes } => {
+//!                 println!("Scan done: {} files, {} bytes", files, bytes);
+//!             },
+//!             StatusUpdate::FileStart { path, size } => {
+//!                 println!("Starting {:?} ({} bytes)", path, size);
+//!             },
+//!             StatusUpdate::FileEnd { path, size, elapsed } => {
+//!                 println!("Finished {:?} ({} bytes) in {:?}", path, size, elapsed);
+//!             },
 //!             StatusUpdate::Error(e) => {
 //!                 panic!("Error during copy: {}", e);
 //!             }
@@ -125,6 +134,15 @@ mod tests {
                 },
                 StatusUpdate::Size(v) => {
                     println!("Size update: {v}");
+                },
+                StatusUpdate::ScanDone { files, bytes } => {
+                    println!("Scan done: {files} files, {bytes} bytes");
+                },
+                StatusUpdate::FileStart { path, size } => {
+                    println!("Starting {path:?} ({size} bytes)");
+                },
+                StatusUpdate::FileEnd { path, size, elapsed } => {
+                    println!("Finished {path:?} ({size} bytes) in {elapsed:?}");
                 },
                 StatusUpdate::Error(e) => {
                     println!("Error during copy: {e}");
