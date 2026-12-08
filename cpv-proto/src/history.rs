@@ -117,7 +117,7 @@ fn truncate_torn_tail(file: &mut File) -> io::Result<()> {
 /// [`EventKind::Unknown`](crate::EventKind::Unknown) for the caller to skip.
 pub struct HistoryReader {
     input: Box<dyn BufRead + Send>,
-    line: String,
+    line: Vec<u8>,
     done: bool,
 }
 
@@ -138,7 +138,7 @@ impl HistoryReader {
 
     /// Reads events from any line-oriented source (plain, not gzipped).
     pub fn new(input: impl BufRead + Send + 'static) -> Self {
-        HistoryReader { input: Box::new(input), line: String::new(), done: false }
+        HistoryReader { input: Box::new(input), line: Vec::new(), done: false }
     }
 }
 
@@ -151,7 +151,7 @@ impl Iterator for HistoryReader {
                 return None;
             }
             self.line.clear();
-            match self.input.read_line(&mut self.line) {
+            match self.input.read_until(b'\n', &mut self.line) {
                 Ok(0) => {
                     self.done = true;
                     return None;
@@ -162,14 +162,15 @@ impl Iterator for HistoryReader {
                     return Some(Err(e.into()));
                 }
             }
-            let complete = self.line.ends_with('\n');
-            let text = self.line.trim_end_matches(['\n', '\r']);
-            if text.trim().is_empty() {
+            let complete = self.line.ends_with(b"\n");
+            let text = self.line.trim_ascii_end();
+            if text.trim_ascii().is_empty() {
                 continue;
             }
-            return match crate::decode::<Event>(text) {
+            return match crate::decode_slice::<Event>(text) {
                 Ok(ev) => Some(Ok(ev)),
-                // A crash mid-write: the history ends at the last complete line.
+                // A crash mid-write (possibly inside a multi-byte character): the history ends
+                // at the last complete line.
                 Err(ProtoError::Json(_)) if !complete => {
                     self.done = true;
                     None

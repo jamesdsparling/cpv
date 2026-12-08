@@ -60,10 +60,16 @@ pub trait Versioned {
 /// Decodes one line (with or without its trailing newline) into a message, refusing newer
 /// protocol versions.
 pub fn decode<T: DeserializeOwned + Versioned>(line: &str) -> Result<T, ProtoError> {
-    match serde_json::from_str::<T>(line) {
+    decode_slice(line.as_bytes())
+}
+
+/// [`decode`] for raw bytes, such as a line read from a file. Invalid UTF-8 is a
+/// [`ProtoError::Json`] error.
+pub fn decode_slice<T: DeserializeOwned + Versioned>(line: &[u8]) -> Result<T, ProtoError> {
+    match serde_json::from_slice::<T>(line) {
         Ok(msg) if msg.version() > VERSION => Err(ProtoError::Version { found: msg.version() }),
         Ok(msg) => Ok(msg),
-        Err(e) => match serde_json::from_str::<Envelope>(line) {
+        Err(e) => match serde_json::from_slice::<Envelope>(line) {
             // A newer version may have changed the shape; report the version, not the shape.
             Ok(env) if env.v > VERSION => Err(ProtoError::Version { found: env.v }),
             _ => Err(ProtoError::Json(e)),

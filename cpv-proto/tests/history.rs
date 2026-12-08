@@ -83,6 +83,37 @@ fn torn_last_line_ends_history_and_is_cut_before_appending() {
 }
 
 #[test]
+fn torn_last_line_inside_a_multibyte_character_ends_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = Event::new(0, 0, EventKind::State { state: JobState::Running });
+    let mut w = HistoryWriter::open(dir.path()).unwrap();
+    w.append(&start).unwrap();
+    w.flush().unwrap();
+    drop(w);
+    // The crash cut the line between the two bytes of the "é" (0xC3 0xA9).
+    let path = dir.path().join(EVENTS_FILE);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.extend_from_slice(b"{\"v\":1,\"seq\":1,\"t\":5,\"ev\":\"file_start\",\"path\":\"/a/caf\xC3");
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(read_all(dir.path()), vec![start.clone()]);
+
+    // Appending after the crash cuts the torn bytes off.
+    let next = Event::new(1, 5, EventKind::FileStart { path: "/a/café".into(), size: 3 });
+    let mut w = HistoryWriter::open(dir.path()).unwrap();
+    w.append(&next).unwrap();
+    w.flush().unwrap();
+    assert_eq!(read_all(dir.path()), vec![start, next]);
+}
+
+#[test]
+fn invalid_utf8_on_a_complete_line_is_an_error() {
+    let input = b"{\"v\":1,\"seq\":0,\"t\":0,\"ev\":\"skipped\",\"path\":\"/a/caf\xC3\",\"reason\":\"exists\"}\n".to_vec();
+    let out: Vec<_> = HistoryReader::new(Cursor::new(input)).collect();
+    assert_eq!(out.len(), 1);
+    assert!(matches!(out[0], Err(ProtoError::Json(_))));
+}
+
+#[test]
 fn torn_only_line_truncates_to_empty() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(EVENTS_FILE), r#"{"v":1,"seq":0"#).unwrap();
