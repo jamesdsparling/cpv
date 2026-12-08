@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use libxcp::config::{Config, Conflict};
+use libxcp::config::{Backup, Config, Conflict};
 use libxcp::drivers::{load_driver, Drivers};
 use libxcp::errors::{Result, XcpError};
 use libxcp::feedback::{ChannelUpdater, SkipReason, StatusUpdate, StatusUpdater};
@@ -20,11 +20,11 @@ fn drivers() -> Vec<Drivers> {
 /// Copy `src` into `dest` with the given policy; return the driver
 /// result and every event sent.
 fn run(drv: Drivers, conflict: Conflict, src: &Path, dest: &Path) -> (Result<()>, Vec<StatusUpdate>) {
-    let config = Arc::new(Config {
-        workers: 2,
-        conflict,
-        ..Config::default()
-    });
+    run_with(drv, Config { conflict, ..Config::default() }, src, dest)
+}
+
+fn run_with(drv: Drivers, config: Config, src: &Path, dest: &Path) -> (Result<()>, Vec<StatusUpdate>) {
+    let config = Arc::new(Config { workers: 2, ..config });
     let updater = ChannelUpdater::new(&config);
     let rx = updater.rx_channel();
     let stats: Arc<dyn StatusUpdater> = Arc::new(updater);
@@ -194,6 +194,21 @@ fn overwrite_replaces_symlinks() {
         assert!(skipped(&events).is_empty());
         assert_eq!(fs::read_link(t.out.join("moved")).unwrap(), Path::new("b"));
         assert_eq!(fs::read_link(t.out.join("dangling")).unwrap(), Path::new("a"));
+    }
+}
+
+#[test]
+fn overwrite_with_backup_keeps_old_symlink() {
+    for drv in drivers() {
+        let t = tree();
+        symlink("b", t.src.join("moved")).unwrap();
+        symlink("c", t.out.join("moved")).unwrap();
+
+        let config = Config { conflict: Conflict::Overwrite, backup: Backup::Numbered, ..Config::default() };
+        let (r, _events) = run_with(drv, config, &t.src, &t.dest);
+        r.unwrap();
+        assert_eq!(fs::read_link(t.out.join("moved")).unwrap(), Path::new("b"));
+        assert_eq!(fs::read_link(t.out.join("moved.~1~")).unwrap(), Path::new("c"));
     }
 }
 

@@ -350,7 +350,7 @@ pub(crate) fn backup_existing(to: &Path, config: &Config) -> Result<()> {
 }
 
 /// Clear the way for a new symlink at `to`: back up (with
-/// [Conflict::Backup]) or remove an existing non-directory, so the
+/// [Conflict::Backup], or as `Config::backup` asks) or remove an existing non-directory, so the
 /// link is replaced rather than failing with EEXIST. [Conflict::Abort]
 /// leaves it (the walker has already refused an existing target).
 pub(crate) fn replace_link_target(to: &Path, config: &Config) -> Result<()> {
@@ -358,6 +358,8 @@ pub(crate) fn replace_link_target(to: &Path, config: &Config) -> Result<()> {
         Conflict::Backup => backup_existing(to, config),
         Conflict::Abort => Ok(()),
         _ => {
+            // Config::backup still applies, as for files.
+            backup_existing(to, config)?;
             if to.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
                 remove_file(to)?;
             }
