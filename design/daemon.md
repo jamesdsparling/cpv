@@ -25,7 +25,7 @@ What the graph needs from a back end, judged against the `StatusUpdate` events c
 - **Linger is off**: `loginctl show-user james -p Linger` gives `Linger=no` (checked 2026-12-08). A
   `systemd --user` service, which is what any option below runs as, is stopped at logout, and so are
   the copies it is running. For copies to survive logout James has to set
-  `users.users.james.linger = true;` in `/etc/nixos` (a system change, his decision). Without it,
+  `users.users.james.linger = true;` in `/etc/nixos` (a system change; James decided on 2026-12-08 to enable it). Without it,
   jobs still survive Nautilus or the terminal closing, but not logout.
 - **Impermanence**: `/` and most of `$HOME` are wiped on boot. Daemon state and job history go under
   `~/.cache/cpv/` (persisted). The socket goes in `$XDG_RUNTIME_DIR` (tmpfs, which is right for a
@@ -71,7 +71,8 @@ github.com/rclone/rclone at that tag.
   (`cpvd.socket`, listening on `$XDG_RUNTIME_DIR/cpv/cpvd.sock`). Runs each job on its own threads
   with libxcp's drivers, so reflink, copy_file_range and sparse copies (`libfs/`) work as in `xcp`.
 - `cpv` client subcommands, all of which talk to the socket:
-  - `cpv start [--move] [--conflict overwrite|skip|backup|abort] SRC... DEST`: queue a job, print its
+  - `cpv start [--move] [--conflict skip|skip-identical|overwrite|backup|abort] SRC... DEST` (default
+    `skip`): queue a job, print its
     id, return at once. `--wait` attaches instead.
   - `cpv jobs [--all] [--json]`: list jobs with state, percent, speed and ETA.
   - `cpv attach [ID]`: replay the job's history and then follow it live with the existing bar or
@@ -267,21 +268,19 @@ alongside E) can run in parallel. New crates are registered in the root `Cargo.t
 | D | Protocol crate `cpv-proto`: versioned requests, replies and events (serde), history reader/writer; adds it to workspace `members` | `cpv-proto/`, `Cargo.toml`, `Cargo.lock` | - |
 | E | `cpvd`: socket server, job manager and queue per device, history and `job.json` in `~/.cache/cpv`, interrupted-job handling; adds it to workspace `members` | `cpvd/`, `Cargo.toml`, `Cargo.lock` | A, D |
 | F | Graph and bar fed from an event stream (replayable), separate from the in-process copy | `src/graph.rs`, `src/progress.rs` | D |
-| G | `cpv start/jobs/attach/pause/resume/cancel/forget` subcommands; root package depends on `cpv-proto` | `src/main.rs`, `src/options.rs`, `src/client.rs`, `Cargo.toml`, `Cargo.lock` | B, D, E, F |
+| G | `cpv start/jobs/attach/pause/resume/cancel/forget` subcommands, `start` defaulting to `--conflict skip`; root package depends on `cpv-proto` | `src/main.rs`, `src/options.rs`, `src/client.rs`, `Cargo.toml`, `Cargo.lock` | B, D, E, F |
 | H | Packaging: flake package for cpvd, `cpvd.service` + `cpvd.socket` user units, home-manager snippet | `flake.nix`, `contrib/systemd/` | E |
 | I | Move support in cpvd and `cpv start --move` | `cpvd/`, `src/options.rs`, `src/client.rs` | C, E, G |
 | - | (nautilus-up repo) "Copy/Move with cpv" actions calling `cpv start` | that repo | G, H |
-| - | (James, `/etc/nixos`) enable linger if jobs must survive logout | - | H |
+| - | (James, `/etc/nixos`) set `users.users.james.linger = true` so jobs survive logout (decided) | - | H |
 
-## Decisions for James
+## Decisions (James, 2026-12-08)
 
-1. **Own daemon `cpvd`** (recommended) or front rclone rcd (loses reflink/sparse/pause/history).
-2. **Linger**: enable `users.users.james.linger` so copies survive logout, or accept that logout
-   stops them (they are then `interrupted` and resumable).
-3. **Transport**: unix socket with JSON lines (recommended; works over ssh with no session bus) or
-   D-Bus.
-4. **Default conflict policy** for jobs started from Nautilus: `skip`, `overwrite` or `abort`.
-   An interactive "ask" per conflict (a job waits in a `needs-answer` state until a client answers)
-   is possible but not in the issue list above; say if you want it.
-5. **History location**: `~/.cache/cpv/` (persisted now) or `~/.local/state/cpv/` (needs adding to
-   `home-manager/persistence.nix`).
+1. Build our own `cpvd` on libxcp, not a front end to rclone rcd.
+2. Enable linger (`users.users.james.linger = true`) so copies survive logout. James makes this
+   change in `/etc/nixos` himself.
+3. Transport: a unix socket with JSON lines, not D-Bus.
+4. Default conflict policy for jobs started from Nautilus (and `cpv start` without `--conflict`):
+   `skip`, which is non-destructive. Resuming an interrupted job uses `skip-identical`. An
+   interactive "ask" per conflict is not planned.
+5. History lives in `~/.cache/cpv/`, which is already persisted.
