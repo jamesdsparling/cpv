@@ -1,0 +1,17 @@
+[package]
+name = "cpv-proto"
+description = "Wire protocol and job history format shared by cpvd and its clients."
+version = "0.1.0"
+rust-version = "1.88.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+flate2 = "1.1.11"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.18"
+
+[dev-dependencies]
+tempfile = "3.27.0"
