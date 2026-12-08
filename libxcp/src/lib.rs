@@ -69,6 +69,9 @@
 //!             StatusUpdate::FileEnd { path, size, elapsed } => {
 //!                 println!("Finished {:?} ({} bytes) in {:?}", path, size, elapsed);
 //!             },
+//!             StatusUpdate::Skipped { path, reason } => {
+//!                 println!("Skipped {:?} ({:?})", path, reason);
+//!             },
 //!             StatusUpdate::Error(e) => {
 //!                 panic!("Error during copy: {}", e);
 //!             }
@@ -144,6 +147,9 @@ mod tests {
                 },
                 StatusUpdate::FileEnd { path, size, elapsed } => {
                     println!("Finished {path:?} ({size} bytes) in {elapsed:?}");
+                },
+                StatusUpdate::Skipped { path, reason } => {
+                    println!("Skipped {path:?} ({reason:?})");
                 },
                 StatusUpdate::Error(e) => {
                     println!("Error during copy: {e}");

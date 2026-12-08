@@ -16,7 +16,7 @@
 
 use clap::{ArgAction, Parser};
 
-use libxcp::config::{Backup, Config, Reflink};
+use libxcp::config::{Backup, Config, Conflict, Reflink};
 use log::LevelFilter;
 use unbytify::unbytify;
 
@@ -203,7 +203,11 @@ impl From<&Opts> for Config {
                 opts.block_size
             },
             gitignore: opts.gitignore,
-            no_clobber: opts.no_clobber,
+            conflict: if opts.no_clobber {
+                Conflict::Abort
+            } else {
+                Conflict::Overwrite
+            },
             no_perms: opts.no_perms,
             no_timestamps: opts.no_timestamps,
             ownership: opts.ownership,

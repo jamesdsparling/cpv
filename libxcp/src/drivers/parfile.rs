@@ -27,12 +27,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
-use crate::config::Config;
+use crate::config::{Config, Conflict};
 use crate::control::{is_cancelled_error, JobControl};
 use crate::drivers::{collect_join, CopyDriver};
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
-use crate::operations::{CopyHandle, Operation, tree_walker};
+use crate::operations::{backup_existing, CopyHandle, Operation, tree_walker};
 
 // ********************************************************************** //
 
@@ -142,16 +142,23 @@ fn copy_worker(
 
             Operation::Link(from, to) => {
                 info!("Worker[{:?}]: Symlink {:?} -> {:?}", thread::current().id(), from, to);
+                if config.conflict == Conflict::Backup {
+                    backup_existing(&to, config)?;
+                }
                 let _r = symlink(&from, &to);
             }
 
             Operation::Special(from, to) => {
                 info!("Worker[{:?}]: Special file {:?} -> {:?}", thread::current().id(), from, to);
                 if to.exists() {
-                    if config.no_clobber {
+                    if config.conflict == Conflict::Abort {
                         return Err(XcpError::DestinationExists("Destination file exists and --no-clobber is set.", to).into());
                     }
-                    remove_file(&to)?;
+                    if config.conflict == Conflict::Backup {
+                        backup_existing(&to, config)?;
+                    } else {
+                        remove_file(&to)?;
+                    }
                 }
                 copy_node(&from, &to)?;
             }

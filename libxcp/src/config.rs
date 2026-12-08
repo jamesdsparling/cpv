@@ -79,6 +79,45 @@ impl FromStr for Backup {
     }
 }
 
+/// What to do when a file's destination already exists. [FromStr] is
+/// supported. Existing directories are merged into, not treated as a
+/// conflict, except by [Conflict::Abort].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Conflict {
+    /// Replace the existing file (the default). [Config::backup] still
+    /// applies, as `--backup` does in `xcp`.
+    #[default]
+    Overwrite,
+    /// Keep the existing file and report a
+    /// [StatusUpdate::Skipped](crate::feedback::StatusUpdate::Skipped).
+    Skip,
+    /// Skip the file if the destination looks identical (same type and
+    /// size, and the same modification time for files; the same link
+    /// text for symlinks), otherwise overwrite it. Used to resume a job.
+    SkipIdentical,
+    /// Rename the existing file to a numbered backup
+    /// (`file.txt.~N~`) before copying, whatever [Config::backup] says.
+    Backup,
+    /// Stop the whole job at the first existing destination, including
+    /// an existing directory. This is `xcp --no-clobber`.
+    Abort,
+}
+
+impl FromStr for Conflict {
+    type Err = XcpError;
+
+    fn from_str(s: &str) -> result::Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "overwrite" => Ok(Conflict::Overwrite),
+            "skip" => Ok(Conflict::Skip),
+            "skip-identical" => Ok(Conflict::SkipIdentical),
+            "backup" => Ok(Conflict::Backup),
+            "abort" => Ok(Conflict::Abort),
+            _ => Err(XcpError::InvalidArguments(format!("Unexpected value for 'conflict': {s}"))),
+        }
+    }
+}
+
 /// A structure defining the runtime options for copy-drivers. This
 /// would normally be passed to `load_driver()`.
 #[derive(Clone, Debug)]
@@ -99,8 +138,10 @@ pub struct Config {
     /// `false`.
     pub gitignore: bool,
 
-    /// Do not overwrite existing files. Default is `false`.
-    pub no_clobber: bool,
+    /// What to do when a destination already exists. Default is
+    /// [Conflict::Overwrite]; `xcp --no-clobber` maps to
+    /// [Conflict::Abort].
+    pub conflict: Conflict,
 
     /// Do not copy the file permissions. Default is `false`.
     pub no_perms: bool,
@@ -162,7 +203,7 @@ impl Default for Config {
             workers: num_cpus::get(),
             block_size: u64::MAX,
             gitignore: false,
-            no_clobber: false,
+            conflict: Conflict::Overwrite,
             no_perms: false,
             no_timestamps: false,
             ownership: false,

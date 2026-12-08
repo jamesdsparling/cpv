@@ -47,8 +47,23 @@ pub enum StatusUpdate {
     FileStart { path: PathBuf, size: u64 },
     /// A file copy has finished, with the wall-clock time it took.
     FileEnd { path: PathBuf, size: u64, elapsed: Duration },
+    /// A source was not copied because its destination exists and the
+    /// [Conflict](crate::config::Conflict) policy keeps it. `path` is the
+    /// source path, as in `FileStart`; its bytes are not counted in
+    /// `Size` or `ScanDone`.
+    Skipped { path: PathBuf, reason: SkipReason },
     /// An error during a copy operation.
     Error(XcpError)
+}
+
+/// Why a source was skipped; see [StatusUpdate::Skipped].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SkipReason {
+    /// The destination exists ([Conflict::Skip](crate::config::Conflict::Skip)).
+    Exists,
+    /// The destination exists and looks identical to the source
+    /// ([Conflict::SkipIdentical](crate::config::Conflict::SkipIdentical)).
+    Identical,
 }
 
 pub trait StatusUpdater: Sync + Send {

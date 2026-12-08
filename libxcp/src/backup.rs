@@ -5,7 +5,7 @@ use std::{
 
 use regex::Regex;
 
-use crate::{errors::{Result, XcpError}, config::{Config, Backup}};
+use crate::{errors::{Result, XcpError}, config::{Config, Backup, Conflict}};
 
 const BAK_PATTERN: &str = r"^\~(\d+)\~$";
 static BAK_REGEX: OnceLock<Regex> = OnceLock::new();
@@ -26,6 +26,10 @@ pub(crate) fn get_backup_path(file: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) fn needs_backup(file: &Path, conf: &Config) -> Result<bool> {
+    if conf.conflict == Conflict::Backup {
+        // Includes a dangling symlink; a directory is merged into.
+        return Ok(file.symlink_metadata().is_ok_and(|m| !m.is_dir()));
+    }
     let need = match conf.backup {
         Backup::None => false,
         Backup::Auto if file.exists() => {

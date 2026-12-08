@@ -29,10 +29,10 @@ use log::{debug, error, info, warn};
 use walkdir::WalkDir;
 
 use crate::backup::{get_backup_path, needs_backup};
-use crate::config::{Config, Reflink};
+use crate::config::{Config, Conflict, Reflink};
 use crate::control::JobControl;
 use crate::errors::{Result, XcpError};
-use crate::feedback::{StatusUpdate, StatusUpdater};
+use crate::feedback::{SkipReason, StatusUpdate, StatusUpdater};
 use crate::paths::{parse_ignore, ignore_filter};
 
 #[derive(Debug)]
@@ -54,11 +54,7 @@ impl CopyHandle {
         let infd = File::open(from)?;
         let metadata = infd.metadata()?;
 
-        if needs_backup(to, config)? {
-            let backup = get_backup_path(to)?;
-            info!("Backup: Rename {to:?} to {backup:?}");
-            fs::rename(to, backup)?;
-        }
+        backup_existing(to, config)?;
 
         let outfd = File::create(to)?;
         allocate_file(&outfd, metadata.len())?;
@@ -245,7 +241,7 @@ pub fn tree_walker(
                 target_base.clone()
             };
 
-            if config.no_clobber && target.exists() {
+            if config.conflict == Conflict::Abort && target.exists() {
                 let msg = "Destination file exists and --no-clobber is set.";
                 stats.send(StatusUpdate::Error(
                     XcpError::DestinationExists(msg, target)))?;
@@ -253,6 +249,14 @@ pub fn tree_walker(
             }
 
             let ft = FileType::from(meta.file_type());
+
+            if !matches!(ft, FileType::Dir) &&
+                let Some(reason) = skip_reason(&from, &meta, &target, config)?
+            {
+                debug!("Skipping {from:?}: {target:?} exists ({reason:?})");
+                stats.send(StatusUpdate::Skipped { path: from, reason })?;
+                continue;
+            }
             match ft {
                 FileType::File => {
                     debug!("Send copy operation {from:?} to {target:?}");
@@ -300,6 +304,48 @@ pub fn tree_walker(
     debug!("Walk-worker finished: {:?}", thread::current().id());
     stats.send(StatusUpdate::ScanDone { files: scanned_files, bytes: scanned_bytes })?;
 
+    Ok(())
+}
+
+/// Whether the conflict policy skips copying `from` (a non-directory
+/// with metadata `meta`) onto `target`; `None` means copy it.
+fn skip_reason(from: &Path, meta: &Metadata, target: &Path, config: &Config) -> Result<Option<SkipReason>> {
+    let Ok(dmeta) = target.symlink_metadata() else {
+        return Ok(None);
+    };
+    let reason = match config.conflict {
+        Conflict::Skip => Some(SkipReason::Exists),
+        Conflict::SkipIdentical if is_identical(from, meta, target, &dmeta)? => Some(SkipReason::Identical),
+        _ => None,
+    };
+    Ok(reason)
+}
+
+/// A cheap identity check for resuming a job: regular files of the same
+/// size and modification time (which a finished copy carries, unless
+/// `no_timestamps` is set; an interrupted one does not), or symlinks
+/// with the same link text.
+fn is_identical(from: &Path, meta: &Metadata, target: &Path, dmeta: &Metadata) -> Result<bool> {
+    let (sft, dft) = (meta.file_type(), dmeta.file_type());
+    let same = if sft.is_file() && dft.is_file() {
+        meta.len() == dmeta.len() && meta.modified()? == dmeta.modified()?
+    } else if sft.is_symlink() && dft.is_symlink() {
+        read_link(from)? == read_link(target)?
+    } else {
+        false
+    };
+    Ok(same)
+}
+
+/// Move an existing destination aside to a numbered backup if the
+/// config asks for one ([Conflict::Backup], or `backup` with
+/// [Conflict::Overwrite]).
+pub(crate) fn backup_existing(to: &Path, config: &Config) -> Result<()> {
+    if needs_backup(to, config)? {
+        let backup = get_backup_path(to)?;
+        info!("Backup: Rename {to:?} to {backup:?}");
+        fs::rename(to, backup)?;
+    }
     Ok(())
 }
 
