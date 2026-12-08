@@ -486,6 +486,7 @@ fn run_job(job: &Arc<Job>, start_paused: bool) -> JobState {
 /// libxcp reports no `Copied` bytes for a reflinked file or for the holes of a sparse one, so
 /// the bytes reported are the larger of the bytes copied and the sizes of the files finished:
 /// never going back, and equal to the total once every file is done.
+/// Workaround until #14 makes libxcp report those bytes.
 struct Recorder {
     job: Arc<Job>,
     /// Bytes libxcp reported copied.
