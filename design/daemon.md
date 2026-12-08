@@ -119,7 +119,7 @@ so a replay draws the graph exactly as it was drawn live:
 {"v":1,"seq":0,"t":0,"ev":"job","id":"20261208-0007","mode":"copy","sources":["/a/x"],"dest":"/b","options":{...},"created":"2026-12-08T14:03:11Z"}
 {"v":1,"seq":1,"t":2,"ev":"state","state":"running"}
 {"v":1,"seq":2,"t":40,"ev":"file_start","path":"/a/x/big.iso","size":4700000000}
-{"v":1,"seq":3,"t":100,"ev":"progress","bytes":52428800,"total":4700000000,"files_done":0}
+{"v":1,"seq":3,"t":50,"ev":"progress","bytes":52428800,"total":4700000000,"files_done":0}
 {"v":1,"seq":4,"t":180,"ev":"scan_done","files":1234,"bytes":9800000000}
 {"v":1,"seq":5,"t":9100,"ev":"file_end","path":"/a/x/big.iso","size":4700000000,"elapsed_ms":9060}
 {"v":1,"seq":6,"t":9100,"ev":"skipped","path":"/a/x/old.txt","reason":"exists"}
@@ -128,9 +128,10 @@ so a replay draws the graph exactly as it was drawn live:
 ```
 
 - `progress` replaces libxcp's raw `Copied(n)` and `Size(n)`: the daemon accumulates them and writes
-  one `progress` record (cumulative bytes copied and bytes known so far) every 100 ms while bytes
-  move. That bounds the history at about 36,000 lines an hour however small the blocks are, and is
-  finer than the graph's 512 buckets need. `progress` carries cumulative values, so a client that
+  one `progress` record (cumulative bytes copied and bytes known so far) every 50 ms while bytes
+  move, the same as the graph's `SAMPLE_INTERVAL` (`src/graph.rs`), so a replay samples exactly
+  what a live view samples. That bounds the history at about 72,000 lines (roughly 5 MB before
+  gzip) an hour however small the blocks are. `progress` carries cumulative values, so a client that
   joins mid-stream needs no earlier `progress` to be right.
 - `file_start`/`file_end` are kept one per file. For trees of millions of tiny files this is the
   bulk of the history; the log is written through a buffered writer and gzipped when the job ends
@@ -181,6 +182,10 @@ configurable and defaults to `~/.cache/cpv`.
    `Mutex<bool>` + `Condvar`) passed to the driver alongside the `StatusUpdater`. It is checked in
    `CopyHandle::copy_bytes` once per block (`libxcp/src/operations.rs`), in the `tree_walker` loop,
    and in the workers before each `Operation` (`drivers/parfile.rs`, `drivers/parblock.rs`).
+   The change is **additive**: `CopyDriver` gains
+   `copy_with_control(sources, dest, stats, control)`, and the existing `copy()` stays with the
+   same signature as a provided method that calls it with a control that never fires. Its callers
+   (`src/main.rs:160`, the doc example and test in `libxcp/src/lib.rs`) do not change.
    Cancel returns a new `XcpError::Cancelled`; the handle being written removes its partial
    destination instead of finalising it (`CopyHandle::drop` currently always finalises). Pause blocks
    at the same points, so a pause takes effect within one block (default block size). A reflink of
@@ -248,19 +253,23 @@ and "Move with cpv" to a chosen folder, or catching paste) is a nautilus-up issu
 
 ### Follow-up issues
 
-Each issue owns disjoint paths; those that touch `libxcp/` run one after another.
+Where two issues own a common path (`libxcp/`, `src/options.rs`, `Cargo.toml`, `Cargo.lock`), the
+later one depends on the earlier, so they never run at the same time; the `depends` column below
+already orders every such pair. Issues with disjoint paths and no dependency (A and D, then F
+alongside E) can run in parallel. New crates are registered in the root `Cargo.toml` workspace
+`members` by the issue that creates them, which therefore also owns `Cargo.toml` and `Cargo.lock`.
 
 | # | Title | owns | depends |
 |---|---|---|---|
-| A | libxcp: job control (cancel and pause) checked per block, partial file removed on cancel | `libxcp/` | - |
+| A | libxcp: job control (cancel and pause) checked per block, partial file removed on cancel; additive `copy_with_control`, `copy()` unchanged | `libxcp/` | - |
 | B | libxcp: conflict policy enum and `Skipped` event; `--no-clobber` maps to `Abort` | `libxcp/`, `src/options.rs` | A |
 | C | libxcp: move mode (same-device rename, else copy then delete sources after success, optional verify) | `libxcp/`, `libfs/` | B |
-| D | Protocol crate `cpv-proto`: versioned requests, replies and events (serde), history reader/writer | `cpv-proto/`, `Cargo.toml` | - |
-| E | `cpvd`: socket server, job manager and queue per device, history and `job.json` in `~/.cache/cpv`, interrupted-job handling | `cpvd/` | A, D |
+| D | Protocol crate `cpv-proto`: versioned requests, replies and events (serde), history reader/writer; adds it to workspace `members` | `cpv-proto/`, `Cargo.toml`, `Cargo.lock` | - |
+| E | `cpvd`: socket server, job manager and queue per device, history and `job.json` in `~/.cache/cpv`, interrupted-job handling; adds it to workspace `members` | `cpvd/`, `Cargo.toml`, `Cargo.lock` | A, D |
 | F | Graph and bar fed from an event stream (replayable), separate from the in-process copy | `src/graph.rs`, `src/progress.rs` | D |
-| G | `cpv start/jobs/attach/pause/resume/cancel/forget` subcommands | `src/main.rs`, `src/options.rs`, `src/client.rs` | D, E, F |
+| G | `cpv start/jobs/attach/pause/resume/cancel/forget` subcommands; root package depends on `cpv-proto` | `src/main.rs`, `src/options.rs`, `src/client.rs`, `Cargo.toml`, `Cargo.lock` | B, D, E, F |
 | H | Packaging: flake package for cpvd, `cpvd.service` + `cpvd.socket` user units, home-manager snippet | `flake.nix`, `contrib/systemd/` | E |
-| I | Move support in cpvd and `cpv start --move` | `cpvd/`, `src/` | C, G |
+| I | Move support in cpvd and `cpv start --move` | `cpvd/`, `src/options.rs`, `src/client.rs` | C, E, G |
 | - | (nautilus-up repo) "Copy/Move with cpv" actions calling `cpv start` | that repo | G, H |
 | - | (James, `/etc/nixos`) enable linger if jobs must survive logout | - | H |
 
