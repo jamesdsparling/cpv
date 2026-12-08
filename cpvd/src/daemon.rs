@@ -161,6 +161,7 @@ impl Daemon {
         st.jobs.insert(id.clone(), job);
         st.queue.push(id.clone());
         self.schedule(&mut st);
+        self.save_queue(&st);
         Ok(id)
     }
 
@@ -188,6 +189,7 @@ impl Daemon {
             info!("Job {id} queued again after an interruption");
             st.queue.push(id.clone());
             self.schedule(&mut st);
+            self.save_queue(&st);
             Ok(())
         } else {
             job.resume_paused()

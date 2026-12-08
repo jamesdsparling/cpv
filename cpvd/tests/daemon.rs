@@ -1,0 +1,508 @@
+//! End-to-end tests: run the `cpvd` binary on a temporary state directory and socket and talk
+//! to it in the wire protocol.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use cpv_proto::history::HistoryReader;
+use cpv_proto::{
+    Conflict, Event, EventKind, Incoming, JobId, JobSpec, JobState, JobSummary, Mode, Op, Options,
+    Reply, Request,
+};
+use tempfile::TempDir;
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+struct Daemon {
+    child: Child,
+    sock: PathBuf,
+}
+
+impl Daemon {
+    fn spawn(tmp: &Path, extra: &[&str]) -> Daemon {
+        let sock = tmp.join("run/cpvd.sock");
+        let child = Command::new(env!("CARGO_BIN_EXE_cpvd"))
+            .arg("--state-dir")
+            .arg(tmp.join("state"))
+            .arg("--socket")
+            .arg(&sock)
+            .args(extra)
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("start cpvd");
+        let d = Daemon { child, sock };
+        let start = Instant::now();
+        while UnixStream::connect(&d.sock).is_err() {
+            assert!(start.elapsed() < TIMEOUT, "cpvd did not come up");
+            sleep(Duration::from_millis(20));
+        }
+        d
+    }
+
+    fn client(&self) -> Client {
+        let s = UnixStream::connect(&self.sock).unwrap();
+        s.set_read_timeout(Some(TIMEOUT)).unwrap();
+        Client { r: BufReader::new(s.try_clone().unwrap()), w: s, req: 0 }
+    }
+
+    /// Kills the daemon as a crash would.
+    fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Client {
+    r: BufReader<UnixStream>,
+    w: UnixStream,
+    req: u64,
+}
+
+impl Client {
+    fn send_line(&mut self, line: &str) -> Reply {
+        self.w.write_all(line.as_bytes()).unwrap();
+        self.w.write_all(b"\n").unwrap();
+        match self.read() {
+            Incoming::Reply(r) => r,
+            Incoming::Event(e) => panic!("expected a reply, got {e:?}"),
+        }
+    }
+
+    fn read(&mut self) -> Incoming {
+        let mut line = String::new();
+        assert!(self.r.read_line(&mut line).unwrap() > 0, "daemon closed the connection");
+        Incoming::decode(&line).unwrap()
+    }
+
+    fn call(&mut self, op: Op) -> Reply {
+        self.req += 1;
+        let req = self.req;
+        let reply = self.send_line(&cpv_proto::encode(&Request::new(req, op)).unwrap());
+        assert_eq!(reply.req, Some(req));
+        reply
+    }
+
+    fn ok(&mut self, op: Op) -> Reply {
+        let what = format!("{op:?}");
+        self.call(op).into_result().unwrap_or_else(|e| panic!("{what}: {e}"))
+    }
+
+    fn err(&mut self, op: Op) -> String {
+        let r = self.call(op);
+        assert!(!r.ok, "expected an error, got {r:?}");
+        r.error.unwrap()
+    }
+
+    fn start(&mut self, spec: JobSpec) -> JobId {
+        self.ok(Op::Start(spec)).job.unwrap()
+    }
+
+    fn list(&mut self, all: bool) -> Vec<JobSummary> {
+        self.ok(Op::List { all }).jobs.unwrap()
+    }
+
+    fn summary(&mut self, id: &JobId) -> JobSummary {
+        self.list(true).into_iter().find(|s| &s.id == id).expect("job listed")
+    }
+
+    fn wait_state(&mut self, id: &JobId, state: JobState) -> JobSummary {
+        let start = Instant::now();
+        loop {
+            let s = self.summary(id);
+            if s.state == state {
+                return s;
+            }
+            assert!(start.elapsed() < TIMEOUT, "job {id} stuck in {:?}, wanted {state:?}", s.state);
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Subscribes and reads events until the job's stream reaches an ended state.
+    fn subscribe(&mut self, id: &JobId, from_seq: u64) -> Vec<Event> {
+        self.ok(Op::Subscribe { job: id.clone(), from_seq });
+        let mut events = Vec::new();
+        loop {
+            match self.read() {
+                Incoming::Event(ev) => {
+                    let end = matches!(ev.kind, EventKind::State { state } if state.is_ended());
+                    events.push(ev);
+                    if end {
+                        return events;
+                    }
+                }
+                Incoming::Reply(r) => panic!("unexpected reply {r:?}"),
+            }
+        }
+    }
+}
+
+fn spec(sources: &[&Path], dest: &Path) -> JobSpec {
+    JobSpec {
+        mode: Mode::Copy,
+        sources: sources.iter().map(|p| p.to_path_buf()).collect(),
+        dest: dest.to_path_buf(),
+        options: Options { conflict: Conflict::Overwrite, ..Options::default() },
+        origin: Some("test".into()),
+    }
+}
+
+/// A source tree of a few files, one of them a few blocks long.
+fn source_tree(tmp: &Path, name: &str) -> PathBuf {
+    let src = tmp.join(name);
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(src.join("a.txt"), b"hello").unwrap();
+    fs::write(src.join("sub/b.txt"), b"world").unwrap();
+    let big: Vec<u8> = (0..3 * 1024 * 1024 + 17).map(|i| (i % 251) as u8).collect();
+    fs::write(src.join("big.bin"), big).unwrap();
+    src
+}
+
+fn job_dir(tmp: &Path, id: &JobId) -> PathBuf {
+    tmp.join("state/jobs").join(id.as_str())
+}
+
+fn states(events: &[Event]) -> Vec<JobState> {
+    events
+        .iter()
+        .filter_map(|e| match e.kind {
+            EventKind::State { state } => Some(state),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn copy_job_completes_with_history_and_summary() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+
+    let id = c.start(spec(&[&src], &dest));
+    let events = c.subscribe(&id, 0);
+
+    // Numbered from 0 without gaps, time never going back, `job` first.
+    for (i, ev) in events.iter().enumerate() {
+        assert_eq!(ev.seq, i as u64);
+    }
+    assert!(events.windows(2).all(|w| w[0].t <= w[1].t));
+    match &events[0].kind {
+        EventKind::Job { id: jid, spec: s, .. } => {
+            assert_eq!(jid, &id);
+            assert_eq!(s.sources, vec![src.clone()]);
+        }
+        k => panic!("first event is {k:?}"),
+    }
+    assert_eq!(states(&events), [JobState::Queued, JobState::Running, JobState::Completed]);
+    let ends = events.iter().filter(|e| matches!(e.kind, EventKind::FileEnd { .. })).count();
+    assert_eq!(ends, 3);
+    let total = 5 + 5 + 3 * 1024 * 1024 + 17;
+    assert!(events.iter().any(|e| e.kind == EventKind::ScanDone { files: 3, bytes: total }));
+    let last_progress = events.iter().rev().find_map(|e| match e.kind {
+        EventKind::Progress { bytes, total, files_done } => Some((bytes, total, files_done)),
+        _ => None,
+    });
+    assert_eq!(last_progress, Some((total, total, 3)));
+
+    // The copy itself.
+    assert_eq!(fs::read(dest.join("src/a.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read(dest.join("src/sub/b.txt")).unwrap(), b"world");
+    assert_eq!(fs::read(dest.join("src/big.bin")).unwrap(), fs::read(src.join("big.bin")).unwrap());
+
+    // The history is compressed once the job ended and reads back the same.
+    let dir = job_dir(tmp.path(), &id);
+    assert!(dir.join("events.jsonl.gz").exists());
+    assert!(!dir.join("events.jsonl").exists());
+    let replay: Vec<Event> = HistoryReader::open(&dir).unwrap().map(Result::unwrap).collect();
+    assert_eq!(replay, events);
+
+    // The summary, in the reply and on disk.
+    let s = c.summary(&id);
+    assert_eq!(s.state, JobState::Completed);
+    assert_eq!((s.files_total, s.bytes_total), (Some(3), Some(total)));
+    assert_eq!((s.files_done, s.bytes_done, s.errors), (3, total, 0));
+    assert!(s.started.is_some() && s.ended.is_some());
+    let on_disk: JobSummary =
+        serde_json::from_slice(&fs::read(dir.join("job.json")).unwrap()).unwrap();
+    assert_eq!(on_disk, s);
+
+    // Ended jobs are listed only with `all`; forget removes them.
+    assert!(c.list(false).is_empty());
+    c.ok(Op::Forget { job: id.clone() });
+    assert!(!dir.exists());
+    assert!(c.list(true).is_empty());
+    assert!(c.err(Op::Forget { job: id }).contains("no job"));
+}
+
+#[test]
+fn subscribe_from_seq_replays_the_rest() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+    let id = c.start(spec(&[&src], &tmp.path().join("dest")));
+    let all = c.subscribe(&id, 0);
+    let rest = c.subscribe(&id, 3);
+    assert_eq!(rest, all[3..]);
+    // The connection takes requests again after a stream.
+    assert_eq!(c.list(true).len(), 1);
+}
+
+#[test]
+fn bad_requests_are_refused() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let dest = tmp.path().join("dest");
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+
+    assert!(c.err(Op::Start(spec(&[Path::new("src")], &dest))).contains("not absolute"));
+    assert!(c.err(Op::Start(spec(&[&src], Path::new("dest")))).contains("not absolute"));
+    assert!(c.err(Op::Start(spec(&[&tmp.path().join("missing")], &dest))).contains("cannot read source"));
+    let mut mv = spec(&[&src], &dest);
+    mv.mode = Mode::Move;
+    assert!(c.err(Op::Start(mv)).contains("move"));
+
+    let unknown = JobId::new(20000101, 1);
+    for op in [
+        Op::Pause { job: unknown.clone() },
+        Op::Resume { job: unknown.clone() },
+        Op::Cancel { job: unknown.clone() },
+        Op::Subscribe { job: unknown.clone(), from_seq: 0 },
+    ] {
+        assert!(c.err(op).contains("no job"));
+    }
+
+    // Malformed lines get an error reply addressed to their `req` when it can be read.
+    let r = c.send_line(r#"{"v":1,"req":42,"op":"frobnicate"}"#);
+    assert_eq!((r.ok, r.req), (false, Some(42)));
+    let r = c.send_line("not json");
+    assert_eq!((r.ok, r.req), (false, None));
+    let r = c.send_line(r#"{"v":2,"req":7,"op":"list"}"#);
+    assert_eq!((r.ok, r.req), (false, Some(7)));
+    assert!(r.error.unwrap().contains("version"));
+
+    // Nothing was queued.
+    assert!(c.list(true).is_empty());
+}
+
+#[test]
+fn socket_is_private_and_single() {
+    let tmp = TempDir::new().unwrap();
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&d.sock), 0o600);
+    assert_eq!(mode(d.sock.parent().unwrap()), 0o700);
+
+    // A second daemon on a live socket refuses to start.
+    let out = Command::new(env!("CARGO_BIN_EXE_cpvd"))
+        .arg("--state-dir")
+        .arg(tmp.path().join("state2"))
+        .arg("--socket")
+        .arg(&d.sock)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("another daemon"));
+
+    // A stale socket file left by a crash is replaced.
+    d.kill();
+    let d = Daemon::spawn(tmp.path(), &[]);
+    assert!(d.client().list(true).is_empty());
+}
+
+#[test]
+fn same_device_jobs_queue_pause_resume_cancel() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let dest = tmp.path().join("dest");
+    let d = Daemon::spawn(tmp.path(), &["--start-paused"]);
+    let mut c = d.client();
+
+    let a = c.start(spec(&[&src], &dest.join("a")));
+    let b = c.start(spec(&[&src], &dest.join("b")));
+    let q = c.start(spec(&[&src], &dest.join("q")));
+    assert_eq!(a.number() + 1, b.number());
+
+    // A runs (held paused); B and Q wait for the device.
+    c.wait_state(&a, JobState::Paused);
+    assert_eq!(c.summary(&b).state, JobState::Queued);
+    assert_eq!(c.list(false).len(), 3);
+    let queue: Vec<JobId> =
+        serde_json::from_slice(&fs::read(tmp.path().join("state/queue.json")).unwrap()).unwrap();
+    assert_eq!(queue, [b.clone(), q.clone()]);
+    assert!(c.err(Op::Pause { job: b.clone() }).contains("queued"));
+    assert!(c.err(Op::Forget { job: a.clone() }).contains("only ended"));
+
+    // A queued job can be cancelled at once.
+    c.ok(Op::Cancel { job: q.clone() });
+    assert_eq!(c.summary(&q).state, JobState::Cancelled);
+    assert!(job_dir(tmp.path(), &q).join("events.jsonl.gz").exists());
+
+    // Resuming A lets it finish; then B gets the device.
+    c.ok(Op::Resume { job: a.clone() });
+    c.wait_state(&a, JobState::Completed);
+    assert_eq!(fs::read(dest.join("a/a.txt")).unwrap(), b"hello");
+    c.wait_state(&b, JobState::Paused);
+
+    // Pause a running job, then cancel it. The small copy may finish first, whether or not
+    // the pause got in (the job state machine itself is unit-tested in `job.rs`).
+    c.ok(Op::Resume { job: b.clone() });
+    let _ = c.call(Op::Pause { job: b.clone() });
+    let _ = c.call(Op::Cancel { job: b.clone() });
+    let s = c.wait_ended(&b);
+    assert!(matches!(s.state, JobState::Cancelled | JobState::Completed), "{:?}", s.state);
+    assert!(c.err(Op::Cancel { job: a.clone() }).contains("already ended"));
+
+    let events = c.subscribe(&a, 0);
+    assert_eq!(
+        states(&events),
+        [JobState::Queued, JobState::Paused, JobState::Running, JobState::Completed]
+    );
+}
+
+#[test]
+fn cancel_of_a_paused_job_ends_it_cancelled() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let dest = tmp.path().join("dest");
+    let d = Daemon::spawn(tmp.path(), &["--start-paused"]);
+    let mut c = d.client();
+    let a = c.start(spec(&[&src], &dest));
+    c.wait_state(&a, JobState::Paused);
+    c.ok(Op::Cancel { job: a.clone() });
+    let events = c.subscribe(&a, 0);
+    assert_eq!(states(&events), [JobState::Queued, JobState::Paused, JobState::Cancelled]);
+    assert!(!events.iter().any(|e| matches!(e.kind, EventKind::FileEnd { .. })));
+}
+
+#[test]
+fn crash_interrupts_running_jobs_and_keeps_the_queue() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let dest = tmp.path().join("dest");
+    let d = Daemon::spawn(tmp.path(), &["--start-paused"]);
+    let mut c = d.client();
+    let a = c.start(spec(&[&src], &dest.join("a")));
+    let b = c.start(spec(&[&src], &dest.join("b")));
+    c.wait_state(&a, JobState::Paused);
+    drop(c);
+    d.kill();
+
+    // After the restart A is interrupted and B, still queued, runs.
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+    assert_eq!(c.summary(&a).state, JobState::Interrupted);
+    c.wait_state(&b, JobState::Completed);
+    assert_eq!(fs::read(dest.join("b/a.txt")).unwrap(), b"hello");
+    assert!(c.list(false).is_empty(), "interrupted jobs are listed only with all");
+
+    // A's history says how far it got and stays uncompressed for a resume.
+    let events = c.subscribe(&a, 0);
+    assert_eq!(states(&events), [JobState::Queued, JobState::Paused, JobState::Interrupted]);
+    assert!(job_dir(tmp.path(), &a).join("events.jsonl").exists());
+
+    // An interrupted job can be cancelled (or resumed, below).
+    assert!(c.err(Op::Pause { job: a.clone() }).contains("interrupted"));
+    let ids_before = c.list(true).len();
+    let next = c.start(spec(&[&src], &dest.join("c")));
+    assert!(next.number() > b.number(), "ids are not reused after a restart");
+    c.wait_state(&next, JobState::Completed);
+    assert_eq!(c.list(true).len(), ids_before + 1);
+}
+
+#[test]
+fn resume_of_an_interrupted_job_requeues_it_skipping_identical_files() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let dest = tmp.path().join("dest");
+    let d = Daemon::spawn(tmp.path(), &["--start-paused"]);
+    let mut c = d.client();
+    let a = c.start(spec(&[&src], &dest));
+    c.wait_state(&a, JobState::Paused);
+    drop(c);
+    d.kill();
+
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+    c.wait_state(&a, JobState::Interrupted);
+    c.ok(Op::Resume { job: a.clone() });
+    let s = c.wait_state(&a, JobState::Completed);
+    assert_eq!(s.spec.options.conflict, Conflict::SkipIdentical);
+    assert_eq!(fs::read(dest.join("src/sub/b.txt")).unwrap(), b"world");
+
+    // One history across both runs: numbering continues, time never goes back.
+    let events = c.subscribe(&a, 0);
+    assert_eq!(
+        states(&events),
+        [
+            JobState::Queued,
+            JobState::Paused,
+            JobState::Interrupted,
+            JobState::Queued,
+            JobState::Running,
+            JobState::Completed
+        ]
+    );
+    for (i, ev) in events.iter().enumerate() {
+        assert_eq!(ev.seq, i as u64);
+    }
+    assert!(events.windows(2).all(|w| w[0].t <= w[1].t));
+    assert!(job_dir(tmp.path(), &a).join("events.jsonl.gz").exists());
+}
+
+impl Client {
+    fn wait_ended(&mut self, id: &JobId) -> JobSummary {
+        let start = Instant::now();
+        loop {
+            let s = self.summary(id);
+            if s.state.is_ended() {
+                return s;
+            }
+            assert!(start.elapsed() < TIMEOUT, "job {id} did not end");
+            sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
+fn jobs_to_different_devices_run_at_once() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = TempDir::new().unwrap();
+    // Needs a second filesystem; /dev/shm is a tmpfs on Linux.
+    let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+        eprintln!("skipped: no /dev/shm");
+        return;
+    };
+    if fs::metadata(other.path()).unwrap().dev() == fs::metadata(tmp.path()).unwrap().dev() {
+        eprintln!("skipped: /dev/shm is on the same device as the temp dir");
+        return;
+    }
+    let src = source_tree(tmp.path(), "src");
+    let d = Daemon::spawn(tmp.path(), &["--start-paused"]);
+    let mut c = d.client();
+    let a = c.start(spec(&[&src], &tmp.path().join("dest")));
+    let b = c.start(spec(&[&src], &other.path().join("dest")));
+    // Both hold their own device; neither waits for the other.
+    c.wait_state(&a, JobState::Paused);
+    c.wait_state(&b, JobState::Paused);
+    for id in [&a, &b] {
+        c.ok(Op::Cancel { job: id.clone() });
+        assert_eq!(c.wait_ended(id).state, JobState::Cancelled);
+    }
+}

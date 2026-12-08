@@ -124,7 +124,6 @@ impl Job {
         let mut inner = self.lock();
         if inner.writer.is_none() {
             self.reopen_locked(&mut inner)?;
-            inner.run_start = None;
         }
         Ok(())
     }
@@ -163,7 +162,7 @@ impl Job {
             warn!("Job {}: cannot reopen history: {e}", self.id);
         }
         inner.control = None;
-        inner.run_start = None;
+        Self::stop_clock(&mut inner);
         inner.summary.speed = None;
         inner.summary.eta = None;
         self.set_state_locked(&mut inner, state);
@@ -180,6 +179,7 @@ impl Job {
         inner.writer = Some(HistoryWriter::open(&self.dir)?);
         inner.next_seq = next_seq;
         inner.t_base = last_t;
+        inner.run_start = None;
         Ok(())
     }
 
@@ -235,6 +235,12 @@ impl Job {
         Ok(Subscription { dir: self.dir.clone(), upto: Some(inner.next_seq), live: Some(rx) })
     }
 
+    /// Freezes the job's clock at its current `t`, so later events never go back in time.
+    fn stop_clock(inner: &mut Inner) {
+        inner.t_base = Self::now_t(inner);
+        inner.run_start = None;
+    }
+
     fn now_t(inner: &Inner) -> u64 {
         inner.t_base + inner.run_start.map_or(0, |s| s.elapsed().as_millis() as u64)
     }
@@ -283,6 +289,7 @@ impl Job {
         s.bytes_done = 0;
         s.skipped = 0;
         s.errors = 0;
+        Self::stop_clock(&mut inner);
         inner.run_start = Some(Instant::now());
         inner.control = Some(control);
         self.set_state_locked(&mut inner, if paused { JobState::Paused } else { JobState::Running });
@@ -474,9 +481,16 @@ fn run_job(job: &Arc<Job>, start_paused: bool) -> JobState {
 }
 
 /// Accumulates libxcp's raw byte counts and writes them as `progress` every 50 ms.
+///
+/// libxcp reports no `Copied` bytes for a reflinked file or for the holes of a sparse one, so
+/// the bytes reported are the larger of the bytes copied and the sizes of the files finished:
+/// never going back, and equal to the total once every file is done.
 struct Recorder {
     job: Arc<Job>,
+    /// Bytes libxcp reported copied.
     bytes: u64,
+    /// Sizes of the files finished.
+    ended_bytes: u64,
     total: u64,
     files_done: u64,
     errors: u64,
@@ -491,6 +505,7 @@ impl Recorder {
         Recorder {
             job,
             bytes: 0,
+            ended_bytes: 0,
             total: 0,
             files_done: 0,
             errors: 0,
@@ -516,6 +531,7 @@ impl Recorder {
             }
             StatusUpdate::FileEnd { path, size, elapsed } => {
                 self.files_done += 1;
+                self.ended_bytes += size;
                 let elapsed_ms = elapsed.as_millis() as u64;
                 self.job.record(EventKind::FileEnd { path, size, elapsed_ms });
             }
@@ -533,12 +549,13 @@ impl Recorder {
         }
         let now = Instant::now();
         self.last_tick = now;
-        let values = (self.bytes, self.total, self.files_done);
+        let bytes = self.bytes.max(self.ended_bytes);
+        let values = (bytes, self.total, self.files_done);
         if values == self.written {
             return;
         }
         self.written = values;
-        self.samples.push_back((now, self.bytes));
+        self.samples.push_back((now, bytes));
         while self.samples.len() > 2
             && now.duration_since(self.samples[0].0) > SPEED_WINDOW
         {
@@ -546,9 +563,9 @@ impl Recorder {
         }
         let speed = self.samples.front().and_then(|&(t0, b0)| {
             let dt = now.duration_since(t0).as_secs_f64();
-            (dt > 0.0).then(|| ((self.bytes - b0) as f64 / dt) as u64)
+            (dt > 0.0).then(|| ((bytes - b0) as f64 / dt) as u64)
         });
-        self.job.record_progress(self.bytes, self.total, self.files_done, speed);
+        self.job.record_progress(bytes, self.total, self.files_done, speed);
     }
 }
 
@@ -567,16 +584,59 @@ mod tests {
         assert_eq!(xcp_config(&opts(Conflict::Backup)).unwrap().backup, Backup::Numbered);
     }
 
-    #[test]
-    fn summary_follows_events() {
-        let spec = JobSpec {
+    fn test_spec() -> JobSpec {
+        JobSpec {
             mode: Default::default(),
             sources: vec!["/a".into()],
             dest: "/b".into(),
             options: Default::default(),
             origin: None,
-        };
-        let mut s = new_summary(JobId::new(20261208, 1), spec, "x".into());
+        }
+    }
+
+    #[test]
+    fn pause_resume_cancel_of_a_running_job() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let job = Job::create(&store, JobId::new(20261208, 1), test_spec(), 0).unwrap();
+        assert!(job.pause().unwrap_err().contains("queued"));
+        assert!(job.cancel_run().is_err());
+
+        let control = JobControl::new();
+        job.begin_run(control.clone(), false);
+        assert_eq!(job.state(), JobState::Running);
+        job.pause().unwrap();
+        assert!(control.is_paused());
+        assert_eq!(job.state(), JobState::Paused);
+        assert!(job.pause().is_err());
+        job.resume_paused().unwrap();
+        assert!(!control.is_paused());
+        assert!(job.resume_paused().is_err());
+        job.cancel_run().unwrap();
+        assert!(control.is_cancelled());
+        job.finish(JobState::Cancelled);
+        assert!(job.cancel_run().is_err());
+
+        let saved: JobSummary = serde_json::from_slice(
+            &std::fs::read(store.job_dir(&job.id).join("job.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.state, JobState::Cancelled);
+        assert!(saved.started.is_some() && saved.ended.is_some());
+        let states: Vec<JobState> = cpv_proto::history::HistoryReader::open(store.job_dir(&job.id))
+            .unwrap()
+            .filter_map(|e| match e.unwrap().kind {
+                EventKind::State { state } => Some(state),
+                _ => None,
+            })
+            .collect();
+        use JobState::*;
+        assert_eq!(states, [Queued, Running, Paused, Running, Cancelled]);
+    }
+
+    #[test]
+    fn summary_follows_events() {
+        let mut s = new_summary(JobId::new(20261208, 1), test_spec(), "x".into());
         apply(&mut s, &EventKind::State { state: JobState::Running });
         apply(&mut s, &EventKind::Progress { bytes: 10, total: 20, files_done: 1 });
         apply(&mut s, &EventKind::ScanDone { files: 2, bytes: 20 });

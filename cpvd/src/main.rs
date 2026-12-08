@@ -50,7 +50,13 @@ fn main() -> ExitCode {
         1 => LevelFilter::Debug,
         _ => LevelFilter::Trace,
     };
-    let log_config = ConfigBuilder::new().set_time_level(LevelFilter::Off).build();
+    let mut log_config = ConfigBuilder::new();
+    log_config.set_time_level(LevelFilter::Off);
+    if args.verbose < 2 {
+        // libxcp logs every file at info level; only -vv shows it.
+        log_config.add_filter_allow_str("cpvd");
+    }
+    let log_config = log_config.build();
     let _ = TermLogger::init(level, log_config, TerminalMode::Stderr, ColorChoice::Never);
 
     match run(args) {
