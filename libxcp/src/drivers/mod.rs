@@ -39,8 +39,10 @@ use std::path::{Path, PathBuf};
 use std::result;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::thread;
 
 use crate::config::Config;
+use crate::control::{is_cancelled_error, JobControl};
 use crate::errors::{Result, XcpError};
 use crate::feedback::StatusUpdater;
 
@@ -53,7 +55,42 @@ pub trait CopyDriver {
     /// `StatusUpdate` objects depending on the driver configuration.
     /// `copy()` itself will block until all work is complete, so
     /// should be run in a thread if real-time updates are required.
-    fn copy(&self, sources: Vec<PathBuf>, dest: &Path, stats: Arc<dyn StatusUpdater>) -> Result<()>;
+    fn copy(&self, sources: Vec<PathBuf>, dest: &Path, stats: Arc<dyn StatusUpdater>) -> Result<()> {
+        self.copy_with_control(sources, dest, stats, JobControl::new())
+    }
+
+    /// As [CopyDriver::copy()], but the copy can be cancelled or
+    /// paused through `control` (see [crate::control]). A cancelled
+    /// copy waits for its workers, removes the partially written
+    /// file(s) and returns [XcpError::Cancelled].
+    fn copy_with_control(
+        &self,
+        sources: Vec<PathBuf>,
+        dest: &Path,
+        stats: Arc<dyn StatusUpdater>,
+        control: JobControl,
+    ) -> Result<()>;
+}
+
+/// Collect the result of a joined driver thread. An error that should
+/// end the copy at once is returned as before. A cancel is recorded in
+/// `cancelled` instead, so the caller still joins its other threads
+/// (which remove their partial files) before it returns
+/// [XcpError::Cancelled]; errors after a cancel are ignored.
+pub(crate) fn collect_join(
+    joined: thread::Result<Result<()>>,
+    msg: &str,
+    cancelled: &mut bool,
+) -> Result<()> {
+    let r = joined.map_err(|_| XcpError::CopyError(msg.to_string()))?;
+    match r {
+        Err(e) if is_cancelled_error(&e) => {
+            *cancelled = true;
+            Ok(())
+        }
+        Err(_) if *cancelled => Ok(()),
+        r => r,
+    }
 }
 
 /// An enum specifing the driver to use. This is just a helper for

@@ -86,6 +86,7 @@
 //! [xcp]: https://crates.io/crates/xcp/
 
 pub mod config;
+pub mod control;
 pub mod drivers;
 pub mod errors;
 pub mod feedback;

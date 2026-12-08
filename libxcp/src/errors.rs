@@ -22,6 +22,9 @@ pub use anyhow::Result;
 
 #[derive(Debug, thiserror::Error)]
 pub enum XcpError {
+    #[error("Copy cancelled")]
+    Cancelled,
+
     #[error("Error during copy: {0}")]
     CopyError(String),
 

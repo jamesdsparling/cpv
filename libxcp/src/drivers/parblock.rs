@@ -33,7 +33,8 @@ use log::{error, info};
 use blocking_threadpool::{Builder, ThreadPool};
 
 use crate::config::Config;
-use crate::drivers::CopyDriver;
+use crate::control::JobControl;
+use crate::drivers::{collect_join, CopyDriver};
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
 use crate::operations::{CopyHandle, Operation, tree_walker};
@@ -79,14 +80,21 @@ impl Driver {
 }
 
 impl CopyDriver for Driver {
-    fn copy(&self, sources: Vec<PathBuf>, dest: &Path, stats: Arc<dyn StatusUpdater>) -> Result<()> {
+    fn copy_with_control(
+        &self,
+        sources: Vec<PathBuf>,
+        dest: &Path,
+        stats: Arc<dyn StatusUpdater>,
+        control: JobControl,
+    ) -> Result<()> {
         let (file_tx, file_rx) = cbc::unbounded::<Operation>();
 
         // Start (single) dispatch worker
         let dispatcher = {
             let q_config = self.config.clone();
             let st = stats.clone();
-            thread::spawn(move || dispatch_worker(file_rx, &st, q_config))
+            let ctl = control.clone();
+            thread::spawn(move || dispatch_worker(file_rx, &st, q_config, ctl))
         };
 
         // Thread which walks the file tree and sends jobs to the
@@ -96,14 +104,17 @@ impl CopyDriver for Driver {
             let sc = stats.clone();
             let d = dest.to_path_buf();
             let c = self.config.clone();
-            thread::spawn(move || tree_walker(sources, &d, &c, file_tx, sc))
+            let ctl = control.clone();
+            thread::spawn(move || tree_walker(sources, &d, &c, file_tx, sc, ctl))
         };
 
-        walk_worker.join()
-            .map_err(|_| XcpError::CopyError("Error walking copy tree".to_string()))??;
-        dispatcher.join()
-            .map_err(|_| XcpError::CopyError("Error dispatching copy operation".to_string()))??;
+        let mut cancelled = false;
+        collect_join(walk_worker.join(), "Error walking copy tree", &mut cancelled)?;
+        collect_join(dispatcher.join(), "Error dispatching copy operation", &mut cancelled)?;
 
+        if cancelled {
+            return Err(XcpError::Cancelled.into());
+        }
         Ok(())
     }
 }
@@ -127,6 +138,11 @@ fn queue_file_range(
         let off = range.start + (blkn * bsize);
 
         pool.execute(move || {
+            // Pauses here; a cancel skips the block and marks the
+            // file as aborted, so the last drop of the handle removes it.
+            if harc.check_control().is_err() {
+                return;
+            }
             let copy_result = copy_file_offset(&harc.infd, &harc.outfd, bytes, off as i64);
             let stat_result = match copy_result {
                 Ok(bytes) => {
@@ -153,8 +169,9 @@ fn queue_file_blocks(
     pool: &ThreadPool,
     status_channel: &Arc<dyn StatusUpdater>,
     config: &Arc<Config>,
+    control: &JobControl,
 ) -> Result<u64> {
-    let handle = CopyHandle::new(source, dest, config)?;
+    let handle = CopyHandle::new(source, dest, config, control)?;
     let len = handle.metadata.len();
 
     if handle.try_reflink()? {
@@ -190,7 +207,12 @@ fn queue_file_blocks(
 
 // Dispatch worker; receives queued files and hands them to
 // queue_file_blocks() which splits them onto the copy-pool.
-fn dispatch_worker(file_q: cbc::Receiver<Operation>, stats: &Arc<dyn StatusUpdater>, config: Arc<Config>) -> Result<()> {
+fn dispatch_worker(
+    file_q: cbc::Receiver<Operation>,
+    stats: &Arc<dyn StatusUpdater>,
+    config: Arc<Config>,
+    control: JobControl,
+) -> Result<()> {
     let nworkers = config.num_workers();
     let copy_pool = Builder::new()
         .num_threads(nworkers)
@@ -201,12 +223,18 @@ fn dispatch_worker(file_q: cbc::Receiver<Operation>, stats: &Arc<dyn StatusUpdat
         .queue_len(128)
         .build();
     for op in file_q {
+        if let Err(e) = control.check() {
+            // Let the queued blocks see the cancel and remove their
+            // partial files before returning.
+            copy_pool.join();
+            return Err(e);
+        }
         match op {
             Operation::Copy(from, to) => {
                 info!("Dispatch[{:?}]: Copy {:?} -> {:?}", thread::current().id(), from, to);
                 let size = from.metadata().map(|m| m.len()).unwrap_or(0);
                 stats.send(StatusUpdate::FileStart { path: from.clone(), size })?;
-                let r = queue_file_blocks(&from, &to, &copy_pool, stats, &config);
+                let r = queue_file_blocks(&from, &to, &copy_pool, stats, &config, &control);
                 if let Err(e) = r {
                     stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
                     error!("Dispatcher: Error copying {from:?} -> {to:?}.");
@@ -241,6 +269,12 @@ fn dispatch_worker(file_q: cbc::Receiver<Operation>, stats: &Arc<dyn StatusUpdat
 
     copy_pool.join();
     info!("Pool complete");
+
+    // A cancel after the last file was queued skips its remaining
+    // blocks; report it.
+    if control.is_cancelled() {
+        return Err(XcpError::Cancelled.into());
+    }
 
     Ok(())
 }

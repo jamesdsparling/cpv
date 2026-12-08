@@ -16,9 +16,10 @@
 
 use std::os::unix::fs::{chown, MetadataExt};
 use std::{cmp, thread};
-use std::fs::{self, canonicalize, create_dir_all, read_link, File, Metadata};
+use std::fs::{self, canonicalize, create_dir_all, read_link, remove_file, File, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel as cbc;
 use libfs::{
@@ -29,6 +30,7 @@ use walkdir::WalkDir;
 
 use crate::backup::{get_backup_path, needs_backup};
 use crate::config::{Config, Reflink};
+use crate::control::JobControl;
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
 use crate::paths::{parse_ignore, ignore_filter};
@@ -39,10 +41,16 @@ pub struct CopyHandle {
     pub outfd: File,
     pub metadata: Metadata,
     pub config: Arc<Config>,
+    pub to: PathBuf,
+    pub control: JobControl,
+    /// Set when the copy stopped before all bytes were written
+    /// (cancelled); the destination is then removed instead of
+    /// finalised on drop.
+    aborted: AtomicBool,
 }
 
 impl CopyHandle {
-    pub fn new(from: &Path, to: &Path, config: &Arc<Config>) -> Result<CopyHandle> {
+    pub fn new(from: &Path, to: &Path, config: &Arc<Config>, control: &JobControl) -> Result<CopyHandle> {
         let infd = File::open(from)?;
         let metadata = infd.metadata()?;
 
@@ -60,15 +68,34 @@ impl CopyHandle {
             outfd,
             metadata,
             config: config.clone(),
+            to: to.to_path_buf(),
+            control: control.clone(),
+            aborted: AtomicBool::new(false),
         };
 
         Ok(handle)
+    }
+
+    /// Mark the copy as incomplete, so drop removes the destination.
+    pub fn abort(&self) {
+        self.aborted.store(true, Ordering::Relaxed);
+    }
+
+    /// Job-control check made before each block; a cancel marks the
+    /// copy as aborted.
+    pub fn check_control(&self) -> Result<()> {
+        let r = self.control.check();
+        if r.is_err() {
+            self.abort();
+        }
+        r
     }
 
     /// Copy len bytes from wherever the descriptor cursors are set.
     fn copy_bytes(&self, len: u64, updates: &Arc<dyn StatusUpdater>) -> Result<u64> {
         let mut written = 0;
         while written < len {
+            self.check_control()?;
             let bytes_to_copy = cmp::min(len - written, self.config.block_size);
             let bytes = copy_file_bytes(&self.infd, &self.outfd, bytes_to_copy)? as u64;
             written += bytes;
@@ -148,6 +175,13 @@ impl CopyHandle {
 
 impl Drop for CopyHandle {
     fn drop(&mut self) {
+        if self.aborted.load(Ordering::Relaxed) {
+            info!("Copy of {:?} stopped; removing partial file", self.to);
+            if let Err(e) = remove_file(&self.to) {
+                error!("Error removing partial file {:?}: {}", self.to, e);
+            }
+            return;
+        }
         // FIXME: Should we check for panicking() here?
         if let Err(e) = self.finalise_copy() {
             error!("Error during finalising copy operation {:?} -> {:?}: {}", self.infd, self.outfd, e);
@@ -168,6 +202,7 @@ pub fn tree_walker(
     config: &Config,
     work_tx: cbc::Sender<Operation>,
     stats: Arc<dyn StatusUpdater>,
+    control: JobControl,
 ) -> Result<()> {
     debug!("Starting walk worker {:?}", thread::current().id());
     let mut scanned_files = 0u64;
@@ -192,6 +227,7 @@ pub fn tree_walker(
             .into_iter()
             .filter_entry(|e| ignore_filter(e, &gitignore))
         {
+            control.check()?;
             debug!("Got tree entry {entry:?}");
             let epath = entry?.into_path();
             let from = if config.dereference {
