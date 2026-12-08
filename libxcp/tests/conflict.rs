@@ -204,11 +204,17 @@ fn overwrite_with_backup_keeps_old_symlink() {
         symlink("b", t.src.join("moved")).unwrap();
         symlink("c", t.out.join("moved")).unwrap();
 
+        // A dangling link is backed up too (its target need not exist).
+        symlink("a", t.src.join("dangling")).unwrap();
+        symlink("missing", t.out.join("dangling")).unwrap();
+
         let config = Config { conflict: Conflict::Overwrite, backup: Backup::Numbered, ..Config::default() };
         let (r, _events) = run_with(drv, config, &t.src, &t.dest);
         r.unwrap();
         assert_eq!(fs::read_link(t.out.join("moved")).unwrap(), Path::new("b"));
         assert_eq!(fs::read_link(t.out.join("moved.~1~")).unwrap(), Path::new("c"));
+        assert_eq!(fs::read_link(t.out.join("dangling")).unwrap(), Path::new("a"));
+        assert_eq!(fs::read_link(t.out.join("dangling.~1~")).unwrap(), Path::new("missing"));
     }
 }
 
