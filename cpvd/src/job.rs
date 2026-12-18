@@ -642,7 +642,7 @@ mod tests {
         let job = Job::create(&store, JobId::new(20261208, 1), spec, 0).unwrap();
 
         let (tx, rx) = mpsc::channel();
-        run(job.clone(), false, move || tx.send(()).unwrap()).unwrap();
+        run(job.clone(), true, move || tx.send(()).unwrap()).unwrap();
         // No gap in which the job is still queued without a control to cancel.
         job.cancel_run().unwrap();
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
