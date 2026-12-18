@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use cpv_proto::{JobId, JobSpec, JobState, JobSummary, Mode};
+use cpv_proto::{JobId, JobSpec, JobState, JobSummary};
 use log::{error, info, warn};
 
 use crate::job::{self, Job, Subscription, state_name};
@@ -126,14 +126,12 @@ impl Daemon {
     /// `start`: checks the request and queues the job.
     pub fn start(self: &Arc<Self>, spec: JobSpec) -> Result<JobId, String> {
         spec.validate()?;
-        if spec.mode == Mode::Move {
-            return Err("move jobs are not supported yet".into());
-        }
         for src in &spec.sources {
             src.symlink_metadata()
                 .map_err(|e| format!("cannot read source {}: {e}", src.display()))?;
         }
         let config = job::xcp_config(&spec.options)?;
+        // A move is refused onto or into its source as a copy is.
         for src in &spec.sources {
             libxcp::check_source_target(src, &spec.dest, &config).map_err(|e| e.to_string())?;
         }

@@ -14,12 +14,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cpv_proto::history::{HistoryReader, HistoryWriter};
-use cpv_proto::{Conflict, Driver, Event, EventKind, JobId, JobSpec, JobState, JobSummary, Reflink};
+use cpv_proto::{Conflict, Driver, Event, EventKind, JobId, JobSpec, JobState, JobSummary, Mode, Reflink};
 use crossbeam_channel as cbc;
-use libxcp::config::{Config, Conflict as XcpConflict};
+use libxcp::config::{Config, Conflict as XcpConflict, Verify};
 use libxcp::control::{JobControl, is_cancelled_error};
 use libxcp::drivers::{Drivers, load_driver};
 use libxcp::errors::Result as XcpResult;
+use libxcp::mover::move_with_control;
 use libxcp::feedback::{SkipReason, StatusUpdate, StatusUpdater};
 use log::{error, info, warn};
 
@@ -514,26 +515,48 @@ fn run_job(job: &Arc<Job>, control: JobControl) -> JobState {
     }
 
     let resume = resume_paths(&job.dir).map_err(|e| format!("cannot read history: {e}"));
-    let driver = xcp_config(&spec.options)
+    let loaded = xcp_config(&spec.options)
         .and_then(|mut c| {
             c.resume_paths = resume?.map(Arc::new);
-            Ok(c)
+            Ok(Arc::new(c))
         })
-        .map(Arc::new)
-        .and_then(|c| load_driver(xcp_driver(spec.options.driver), &c).map_err(|e| e.to_string()));
-    let driver = match driver {
-        Ok(d) => d,
+        .and_then(|c| {
+            let d = load_driver(xcp_driver(spec.options.driver), &c).map_err(|e| e.to_string())?;
+            Ok((c, d))
+        });
+    let (config, driver) = match loaded {
+        Ok(cd) => cd,
         Err(msg) => {
             job.record(EventKind::Error { path: None, msg });
             return JobState::Failed;
         }
     };
 
+    let mut sources = spec.sources.clone();
+    if spec.mode == Mode::Move && config.resume_paths.is_some() {
+        // A source the interrupted run renamed, or copied and deleted whole, is gone: it
+        // has been moved already.
+        sources.retain(|s| {
+            let there = s.symlink_metadata().is_ok();
+            if !there {
+                info!("Job {}: {s:?} is gone, moved by the interrupted run", job.id);
+            }
+            there
+        });
+        if sources.is_empty() {
+            return JobState::Completed;
+        }
+    }
+
     let (tx, rx) = cbc::unbounded();
     let copy = {
-        let (sources, dest) = (spec.sources.clone(), spec.dest.clone());
+        let dest = spec.dest.clone();
         let stats: Arc<dyn StatusUpdater> = Arc::new(Forward(tx));
-        thread::spawn(move || driver.copy_with_control(sources, &dest, stats, control))
+        let mode = spec.mode;
+        thread::spawn(move || match mode {
+            Mode::Copy => driver.copy_with_control(sources, &dest, stats, control),
+            Mode::Move => move_with_control(&*driver, &config, sources, &dest, stats, control, Verify::Size),
+        })
     };
 
     let mut rec = Recorder::new(job.clone());
@@ -558,6 +581,7 @@ fn run_job(job: &Arc<Job>, control: JobControl) -> JobState {
         Err(e) if is_cancelled_error(&e) => JobState::Cancelled,
         Err(e) => {
             // A per-file error has already been recorded as it happened; libxcp then stops.
+            // (A move that failed before its delete phase has deleted no source.)
             if rec.errors == 0 {
                 job.record(EventKind::Error { path: None, msg: e.to_string() });
             }

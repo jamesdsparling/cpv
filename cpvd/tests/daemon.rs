@@ -277,9 +277,6 @@ fn bad_requests_are_refused() {
     assert!(c.err(Op::Start(spec(&[Path::new("src")], &dest))).contains("not absolute"));
     assert!(c.err(Op::Start(spec(&[&src], Path::new("dest")))).contains("not absolute"));
     assert!(c.err(Op::Start(spec(&[&tmp.path().join("missing")], &dest))).contains("cannot read source"));
-    let mut mv = spec(&[&src], &dest);
-    mv.mode = Mode::Move;
-    assert!(c.err(Op::Start(mv)).contains("move"));
 
     let unknown = JobId::new(20000101, 1);
     for op in [
@@ -675,4 +672,211 @@ fn history_events(tmp: &Path, id: &JobId) -> Vec<serde_json::Value> {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect()
+}
+
+fn move_spec(sources: &[&Path], dest: &Path) -> JobSpec {
+    JobSpec { mode: Mode::Move, ..spec(sources, dest) }
+}
+
+/// A second filesystem for the temp dir `tmp` (a tmpfs under /dev/shm), or `None` when there
+/// is none.
+fn other_device(tmp: &Path) -> Option<TempDir> {
+    use std::os::unix::fs::MetadataExt;
+    let other = tempfile::tempdir_in("/dev/shm").ok()?;
+    let dev = |p: &Path| fs::metadata(p).unwrap().dev();
+    (dev(other.path()) != dev(tmp)).then_some(other)
+}
+
+fn assert_tree_moved(src: &Path, target: &Path) {
+    assert!(!src.exists(), "{src:?} is still there");
+    assert_eq!(fs::read(target.join("a.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read(target.join("sub/b.txt")).unwrap(), b"world");
+    assert_eq!(fs::metadata(target.join("big.bin")).unwrap().len(), 3 * 1024 * 1024 + 17);
+}
+
+const TREE_BYTES: u64 = 5 + 5 + 3 * 1024 * 1024 + 17;
+
+#[test]
+fn move_on_the_same_device_renames() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+
+    let id = c.start(move_spec(&[&src], &dest));
+    let events = c.subscribe(&id, 0);
+    assert_eq!(states(&events), [JobState::Queued, JobState::Running, JobState::Completed]);
+    assert_tree_moved(&src, &dest.join("src"));
+    // The renamed tree is reported as one file holding all its bytes.
+    let ends: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::FileEnd { path, size, .. } => Some((path.clone(), *size)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [(src.clone(), TREE_BYTES)]);
+    assert!(events.iter().any(|e| e.kind == EventKind::ScanDone { files: 3, bytes: TREE_BYTES }));
+    let s = c.summary(&id);
+    assert_eq!(s.spec.mode, Mode::Move);
+    assert_eq!((s.bytes_done, s.bytes_total, s.errors), (TREE_BYTES, Some(TREE_BYTES), 0));
+}
+
+#[test]
+fn move_across_devices_copies_then_deletes_the_sources() {
+    let tmp = TempDir::new().unwrap();
+    let Some(other) = other_device(tmp.path()) else {
+        eprintln!("skipped: no second filesystem in /dev/shm");
+        return;
+    };
+    let src = source_tree(tmp.path(), "src");
+    let file = tmp.path().join("single.txt");
+    fs::write(&file, b"single").unwrap();
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+
+    let id = c.start(move_spec(&[&src, &file], other.path()));
+    let events = c.subscribe(&id, 0);
+    assert_eq!(states(&events).last(), Some(&JobState::Completed));
+    assert_tree_moved(&src, &other.path().join("src"));
+    assert!(!file.exists());
+    assert_eq!(fs::read(other.path().join("single.txt")).unwrap(), b"single");
+    // Copied file by file.
+    let ends = events.iter().filter(|e| matches!(e.kind, EventKind::FileEnd { .. })).count();
+    assert_eq!(ends, 4);
+    assert_eq!(c.summary(&id).bytes_done, TREE_BYTES + 6);
+}
+
+#[test]
+fn move_keeps_the_sources_of_files_the_conflict_policy_kept() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let dest = tmp.path().join("dest");
+    // The target exists, so the tree cannot be renamed and is copied file by file.
+    fs::create_dir_all(dest.join("src/sub")).unwrap();
+    fs::write(dest.join("src/sub/b.txt"), b"older!").unwrap();
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+
+    let mut sp = move_spec(&[&src], &dest);
+    sp.options.conflict = Conflict::Skip;
+    let id = c.start(sp);
+    let events = c.subscribe(&id, 0);
+    assert_eq!(states(&events).last(), Some(&JobState::Completed));
+    assert!(events.iter().any(|e| matches!(&e.kind,
+        EventKind::Skipped { path, reason } if path.ends_with("sub/b.txt") && reason == "exists")));
+    // The skipped file and its directory stay; the rest has moved.
+    assert_eq!(fs::read(dest.join("src/sub/b.txt")).unwrap(), b"older!");
+    assert_eq!(fs::read(src.join("sub/b.txt")).unwrap(), b"world");
+    assert!(!src.join("a.txt").exists() && !src.join("big.bin").exists());
+    assert_eq!(fs::read(dest.join("src/a.txt")).unwrap(), b"hello");
+}
+
+#[test]
+fn move_onto_or_into_its_source_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+    let e = c.err(Op::Start(move_spec(&[&src], tmp.path())));
+    assert!(e.contains("onto itself"), "{e}");
+    let e = c.err(Op::Start(move_spec(&[&src], &src.join("sub"))));
+    assert!(e.contains("into itself"), "{e}");
+    assert!(c.list(true).is_empty());
+    assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"hello");
+}
+
+#[test]
+fn cancelled_move_leaves_the_sources() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let dest = tmp.path().join("dest");
+    let d = Daemon::spawn(tmp.path(), &["--start-paused"]);
+    let mut c = d.client();
+    let id = c.start(move_spec(&[&src], &dest));
+    c.wait_state(&id, JobState::Paused);
+    c.ok(Op::Cancel { job: id.clone() });
+    assert_eq!(c.wait_ended(&id).state, JobState::Cancelled);
+    assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read(src.join("sub/b.txt")).unwrap(), b"world");
+    assert!(!dest.exists());
+}
+
+#[test]
+fn resumed_move_skips_sources_the_interrupted_run_moved() {
+    let tmp = TempDir::new().unwrap();
+    let a = source_tree(tmp.path(), "a");
+    let b = source_tree(tmp.path(), "b");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let d = Daemon::spawn(tmp.path(), &["--start-paused"]);
+    let mut c = d.client();
+    let id = c.start(move_spec(&[&a, &b], &dest));
+    c.wait_state(&id, JobState::Paused);
+    drop(c);
+    d.kill();
+    // The interrupted run had renamed `a` before it stopped.
+    fs::rename(&a, dest.join("a")).unwrap();
+
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+    c.wait_state(&id, JobState::Interrupted);
+    c.ok(Op::Resume { job: id.clone() });
+    let s = c.wait_state(&id, JobState::Completed);
+    assert_eq!(s.errors, 0);
+    assert_tree_moved(&a, &dest.join("a"));
+    assert_tree_moved(&b, &dest.join("b"));
+
+    // When every source is gone the resumed job has nothing left to do.
+    let c2 = source_tree(tmp.path(), "c");
+    drop(c);
+    d.kill();
+    let d = Daemon::spawn(tmp.path(), &["--start-paused"]);
+    let mut c = d.client();
+    let id = c.start(move_spec(&[&c2], &dest));
+    c.wait_state(&id, JobState::Paused);
+    drop(c);
+    d.kill();
+    fs::rename(&c2, dest.join("c")).unwrap();
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+    c.wait_state(&id, JobState::Interrupted);
+    c.ok(Op::Resume { job: id.clone() });
+    c.wait_state(&id, JobState::Completed);
+    assert_tree_moved(&c2, &dest.join("c"));
+}
+
+#[test]
+fn failed_move_keeps_every_source() {
+    let tmp = TempDir::new().unwrap();
+    let Some(other) = other_device(tmp.path()) else {
+        eprintln!("skipped: no second filesystem in /dev/shm");
+        return;
+    };
+    let src = source_tree(tmp.path(), "src");
+    let unreadable = src.join("sub/b.txt");
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&unreadable).is_ok() {
+        eprintln!("skipped: running as root");
+        return;
+    }
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+    let id = c.start(move_spec(&[&src], other.path()));
+    let events = c.subscribe(&id, 0);
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(states(&events).last(), Some(&JobState::Failed));
+    let errors: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Error { path, msg } => Some((path.clone(), msg.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(errors.iter().any(|(_, m)| m.contains("Permission denied")), "{errors:?}");
+    assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read(src.join("sub/b.txt")).unwrap(), b"world");
+    assert!(src.join("big.bin").exists());
 }

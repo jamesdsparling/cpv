@@ -192,7 +192,7 @@ fn start_spec(args: &StartArgs) -> Result<JobSpec> {
         },
     };
     Ok(JobSpec {
-        mode: Mode::Copy,
+        mode: if args.move_ { Mode::Move } else { Mode::Copy },
         sources,
         dest: absolute(dest)?,
         options,
@@ -878,6 +878,13 @@ mod tests {
         assert_eq!(spec.options.conflict, Conflict::Skip);
         assert_eq!(spec.origin.as_deref(), Some("cli"));
         spec.validate().unwrap();
+        assert_eq!(spec.mode, Mode::Copy);
+        let mv = Opts::try_parse_from([
+            "xcp".as_ref(), "start".as_ref(), "--move".as_ref(), p("a").as_os_str(), p("new").as_os_str(),
+        ])
+        .unwrap();
+        let Some(Command::Start(args)) = &mv.command else { panic!("{mv:?}") };
+        assert_eq!(start_spec(args).unwrap().mode, Mode::Move);
 
         let missing = Opts::try_parse_from(["xcp", "start", "/nonexistent/x", "/tmp"]).unwrap();
         let Some(Command::Start(args)) = &missing.command else { panic!() };

@@ -184,7 +184,7 @@ pub struct Opts {
 /// so they keep running when this program exits.
 #[derive(Clone, Debug, Subcommand)]
 pub enum Command {
-    /// Queue a copy job in the daemon, print its id and return at once.
+    /// Queue a copy (or, with --move, move) job in the daemon, print its id and return at once.
     Start(StartArgs),
     /// List the daemon's jobs: running, queued and interrupted ones, or all with --all.
     Jobs {
@@ -234,6 +234,11 @@ pub struct JobArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct StartArgs {
+    /// Move instead of copy: rename on the same filesystem, else copy and delete the sources
+    /// once the whole copy succeeded.
+    #[arg(long = "move")]
+    pub move_: bool,
+
     /// What to do when a destination file exists.
     #[arg(long, value_enum, default_value = "skip")]
     pub conflict: ConflictArg,
