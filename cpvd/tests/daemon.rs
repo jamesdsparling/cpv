@@ -942,3 +942,79 @@ fn failed_move_keeps_every_source() {
     assert_eq!(fs::read(src.join("sub/b.txt")).unwrap(), b"world");
     assert!(src.join("big.bin").exists());
 }
+
+#[test]
+fn multiple_sources_to_a_dest_that_is_not_a_directory_are_refused() {
+    let tmp = TempDir::new().unwrap();
+    let a = source_tree(tmp.path(), "a");
+    let b = source_tree(tmp.path(), "b");
+    let file = tmp.path().join("file");
+    fs::write(&file, b"keep").unwrap();
+    let missing = tmp.path().join("missing");
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+
+    for mode in [Mode::Copy, Mode::Move] {
+        for dest in [&missing, &file] {
+            let e = c.err(Op::Start(JobSpec { mode, ..spec(&[&a, &b], dest) }));
+            assert!(e.contains("Multiple sources and destination is not a directory"), "{mode:?} {dest:?}: {e}");
+        }
+    }
+
+    // Nothing was queued or written, and the sources are intact.
+    assert!(c.list(true).is_empty());
+    assert!(!missing.exists());
+    assert_eq!(fs::read(&file).unwrap(), b"keep");
+    assert_eq!(fs::read(a.join("a.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read(b.join("sub/b.txt")).unwrap(), b"world");
+
+    // Into an existing directory several sources are still accepted.
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let id = c.start(spec(&[&a, &b], &dest));
+    c.wait_state(&id, JobState::Completed);
+    assert_eq!(fs::read(dest.join("a/a.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read(dest.join("b/sub/b.txt")).unwrap(), b"world");
+}
+
+#[test]
+fn resume_without_a_target_record_writes_one_so_a_second_resume_is_not_nested() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let new = tmp.path().join("new");
+    let (id, d) = interrupt_once_started(tmp.path(), spec(&[&src], &new));
+    // The daemon died before the first run recorded the target (or an older daemon ran it).
+    let target = job_dir(tmp.path(), &id).join("target.json");
+    fs::remove_file(&target).unwrap();
+    d.kill();
+
+    // The first resume records the target as `dest` is now, then is interrupted too.
+    let d = Daemon::spawn(tmp.path(), &["--start-paused"]);
+    let mut c = d.client();
+    c.wait_state(&id, JobState::Interrupted);
+    c.ok(Op::Resume { job: id.clone() });
+    c.wait_state(&id, JobState::Paused);
+    let start = Instant::now();
+    while !target.exists() {
+        assert!(start.elapsed() < TIMEOUT, "{target:?} not written on resume");
+        sleep(Duration::from_millis(10));
+    }
+    let t: serde_json::Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+    assert_eq!(t["into_dest"], false);
+    drop(c);
+    d.kill();
+    // That run had created `new` and copied a.txt into it.
+    fs::create_dir_all(&new).unwrap();
+    fs::copy(src.join("a.txt"), new.join("a.txt")).unwrap();
+
+    // The second resume keeps the layout: `src` becomes `new`, not `new/src`.
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+    c.wait_state(&id, JobState::Interrupted);
+    c.ok(Op::Resume { job: id.clone() });
+    let s = c.wait_state(&id, JobState::Completed);
+    assert_eq!(s.errors, 0);
+    assert!(!new.join("src").exists(), "second resume nested the tree in {new:?}");
+    assert_eq!(fs::read(new.join("sub/b.txt")).unwrap(), b"world");
+    assert_eq!(fs::metadata(new.join("big.bin")).unwrap().len(), 3 * 1024 * 1024 + 17);
+}
