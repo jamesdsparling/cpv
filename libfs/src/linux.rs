@@ -81,21 +81,30 @@ pub fn copy_file_bytes(infd: &File, outfd: &File, bytes: u64) -> Result<usize> {
 /// ask for bytes past the source's length: clip ranges such as FIEMAP
 /// extents, which can end past end of file, to the file length first.
 pub fn copy_file_offset(infd: &File, outfd: &File, bytes: u64, off: i64) -> Result<usize> {
-    let mut done: u64 = 0;
-    while done < bytes {
+    let done = copy_all(bytes, |done, rest| {
         let mut off_in = off as u64 + done;
         let mut off_out = off_in;
-        match try_copy_file_range(infd, Some(&mut off_in), outfd, Some(&mut off_out), bytes - done) {
-            Some(Ok(0)) => return Err(Error::InvalidSource(SOURCE_SHRANK)),
-            Some(Ok(n)) => done += n as u64,
-            Some(Err(e)) => return Err(e),
-            None => {
-                let rest = bytes - done;
-                done += copy_range_uspace(infd, outfd, rest as usize, (off as u64 + done) as usize)? as u64;
-            }
+        match try_copy_file_range(infd, Some(&mut off_in), outfd, Some(&mut off_out), rest) {
+            Some(r) => r,
+            None => copy_range_uspace(infd, outfd, rest as usize, (off as u64 + done) as usize),
+        }
+    })?;
+    Ok(done as usize)
+}
+
+/// Call `step(done, rest)` until `bytes` are copied; `step` copies at
+/// most `rest` bytes and returns the count, which may be short. A 0
+/// return before the end means the source ended early (it shrank
+/// during the copy) and is an error, never a silent gap or a spin.
+fn copy_all(bytes: u64, mut step: impl FnMut(u64, u64) -> Result<usize>) -> Result<u64> {
+    let mut done: u64 = 0;
+    while done < bytes {
+        match step(done, bytes - done)? {
+            0 => return Err(Error::InvalidSource(SOURCE_SHRANK)),
+            n => done += n as u64,
         }
     }
-    Ok(done as usize)
+    Ok(done)
 }
 
 /// Guestimate if file is sparse; if it has less blocks that would be
@@ -249,13 +258,20 @@ pub fn next_sparse_segments(infd: &File, outfd: &File, pos: u64) -> Result<(u64,
 /// Copy data between files, looking for sparse blocks and skipping
 /// them.
 pub fn copy_sparse(infd: &File, outfd: &File) -> Result<u64> {
+    copy_sparse_with(infd, outfd, |rest| copy_file_bytes(infd, outfd, rest))
+}
+
+/// [copy_sparse] with the per-call copy `step(rest)` (copy at most
+/// `rest` bytes at the cursors, return the count) passed in, so tests
+/// can make it return short.
+fn copy_sparse_with(infd: &File, outfd: &File, mut step: impl FnMut(u64) -> Result<usize>) -> Result<u64> {
     let len = infd.metadata()?.len();
 
     let mut pos = 0;
     while pos < len {
         let (next_data, next_hole) = next_sparse_segments(infd, outfd, pos)?;
 
-        let _written = copy_file_bytes(infd, outfd, next_hole - next_data)?;
+        copy_all(next_hole - next_data, |_, rest| step(rest))?;
         pos = next_hole;
     }
 
@@ -929,6 +945,103 @@ mod tests {
         assert!(matches!(err, Error::InvalidSource(_)), "{err:?}");
         // A block within the remaining data still copies whole.
         assert_eq!(copy_file_offset(&infd, &outfd, 512 * 1024, 0)?, 512 * 1024);
+        Ok(())
+    }
+
+    // A step that copies at most 3 bytes per call (a short return
+    // every time) must still copy the whole length, each call asking
+    // for exactly what is left.
+    #[test]
+    fn test_copy_all_short_steps() -> Result<()> {
+        let mut calls = vec![];
+        let done = copy_all(10, |done, rest| {
+            calls.push((done, rest));
+            Ok(rest.min(3) as usize)
+        })?;
+        assert_eq!(done, 10);
+        assert_eq!(calls, vec![(0, 10), (3, 7), (6, 4), (9, 1)]);
+        Ok(())
+    }
+
+    // A 0 return before the end is the early-end error, not a stop
+    // with a zero gap left behind.
+    #[test]
+    fn test_copy_all_zero_step() {
+        let mut n = 0;
+        let err = copy_all(10, |_, rest| {
+            n += 1;
+            Ok(if n == 1 { 4 } else { 0 })
+        }).unwrap_err();
+        assert!(matches!(err, Error::InvalidSource(_)), "{err:?}");
+        assert_eq!(copy_all(0, |_, _| panic!("no call for 0 bytes")).unwrap(), 0);
+    }
+
+    // A sparse source with one data segment (4..6 MiB of 8 MiB).
+    fn sparse_source(dir: &TempDir) -> Result<(PathBuf, File, PathBuf, File)> {
+        let from = dir.path().join("sparse.bin");
+        let to = dir.path().join("sparse.copy.bin");
+        let mut fd = File::create(&from)?;
+        allocate_file(&fd, 8 * 1024 * 1024)?;
+        fd.seek(io::SeekFrom::Start(4 * 1024 * 1024))?;
+        fd.write_all(&vec![0xa5u8; 2 * 1024 * 1024])?;
+        drop(fd);
+        let infd = File::open(&from)?;
+        let outfd = File::create(&to)?;
+        allocate_file(&outfd, 8 * 1024 * 1024)?;
+        Ok((from, infd, to, outfd))
+    }
+
+    // Short copies in a data segment are retried until the segment is
+    // whole: the copy matches the source byte for byte.
+    #[test]
+    #[cfg_attr(feature = "test_no_sparse", ignore = "No FS support")]
+    fn test_copy_sparse_short_copies() -> Result<()> {
+        let dir = tempdir()?;
+        let (from, infd, to, outfd) = sparse_source(&dir)?;
+        let mut calls = 0;
+        let len = copy_sparse_with(&infd, &outfd, |rest| {
+            calls += 1;
+            copy_file_bytes(&infd, &outfd, rest.min(100 * 1024))
+        })?;
+        assert_eq!(len, 8 * 1024 * 1024);
+        assert!(calls > 1, "{calls}");
+        assert_eq!(read(&from)?, read(&to)?);
+        Ok(())
+    }
+
+    // A 0 return in a data segment is the early-end error, not a stop
+    // that leaves the rest of the segment as zeros.
+    #[test]
+    #[cfg_attr(feature = "test_no_sparse", ignore = "No FS support")]
+    fn test_copy_sparse_zero_copy() -> Result<()> {
+        let dir = tempdir()?;
+        let (_, infd, _, outfd) = sparse_source(&dir)?;
+        let mut calls = 0;
+        let err = copy_sparse_with(&infd, &outfd, |rest| {
+            calls += 1;
+            if calls == 1 { copy_file_bytes(&infd, &outfd, rest / 2) } else { Ok(0) }
+        }).unwrap_err();
+        assert!(matches!(err, Error::InvalidSource(_)), "{err:?}");
+        Ok(())
+    }
+
+    // The real copy_sparse on a source truncated inside its data
+    // segment after the length was measured: copy_file_bytes returns
+    // the early-end error, which copy_sparse passes on.
+    #[test]
+    #[cfg_attr(feature = "test_no_sparse", ignore = "No FS support")]
+    fn test_copy_sparse_shrunk_source() -> Result<()> {
+        let dir = tempdir()?;
+        let (from, infd, _, outfd) = sparse_source(&dir)?;
+        let mut shrunk = false;
+        let err = copy_sparse_with(&infd, &outfd, |rest| {
+            if !shrunk {
+                OpenOptions::new().write(true).open(&from)?.set_len(5 * 1024 * 1024)?;
+                shrunk = true;
+            }
+            copy_file_bytes(&infd, &outfd, rest)
+        }).unwrap_err();
+        assert!(matches!(err, Error::InvalidSource(_)), "{err:?}");
         Ok(())
     }
 }
