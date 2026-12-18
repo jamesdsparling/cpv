@@ -101,13 +101,17 @@ impl CopyHandle {
         Ok(written)
     }
 
-    /// Wrapper around copy_bytes that looks for sparse blocks and skips them.
+    /// Wrapper around copy_bytes that looks for sparse blocks and skips
+    /// them. A skipped hole counts as copied.
     fn copy_sparse(&self, updates: &Arc<dyn StatusUpdater>) -> Result<u64> {
         let len = self.metadata.len();
         let mut pos = 0;
 
         while pos < len {
             let (next_data, next_hole) = next_sparse_segments(&self.infd, &self.outfd, pos)?;
+            if next_data > pos {
+                updates.send(StatusUpdate::Copied(next_data - pos))?;
+            }
 
             let _written = self.copy_bytes(next_hole - next_data, updates)?;
             pos = next_hole;
@@ -140,7 +144,9 @@ impl CopyHandle {
 
     pub fn copy_file(&self, updates: &Arc<dyn StatusUpdater>) -> Result<u64> {
         if self.try_reflink()? {
-            return Ok(self.metadata.len());
+            let len = self.metadata.len();
+            updates.send(StatusUpdate::Copied(len))?;
+            return Ok(len);
         }
         let total = if probably_sparse(&self.infd)? {
             self.copy_sparse(updates)?

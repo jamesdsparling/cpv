@@ -176,6 +176,7 @@ fn queue_file_blocks(
 
     if handle.try_reflink()? {
         info!("Reflinked, skipping rest of copy");
+        status_channel.send(StatusUpdate::Copied(len))?;
         return Ok(len);
     }
 
@@ -195,6 +196,10 @@ fn queue_file_blocks(
             let mut queued = 0;
             for ext in sparse_map {
                 queued += queue_file_range(&harc, ext.into(), pool, status_channel)?;
+            }
+            // The holes are not copied; count them as done.
+            if len > queued {
+                status_channel.send(StatusUpdate::Copied(len - queued))?;
             }
             Ok(queued)
         } else {
