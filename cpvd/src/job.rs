@@ -456,17 +456,26 @@ fn resume_paths(dir: &Path) -> io::Result<Option<HashSet<PathBuf>>> {
 ///
 /// The first run records whether `dest` is a directory. A resumed run of a single source
 /// whose `dest` was not a directory then sets `no_target_directory`, so the source still
-/// becomes `dest` although the interrupted run created it. A job with no record (started by
-/// an older daemon) decides at run time, as before.
+/// becomes `dest` although the interrupted run created it.
+///
+/// A resumed run that finds no record (the daemon died before the first run wrote it, or the
+/// job was started by an older daemon) decides from `dest` as it is now and records that, so
+/// a later resume keeps the same layout and cannot nest the tree one level deeper.
 fn fix_target(job: &Job, spec: &JobSpec, resumed: bool) -> Result<bool, String> {
-    let target = if resumed {
+    let recorded = if resumed {
         job.store.read_target(&job.id).map_err(|e| format!("cannot read {TARGET_FILE}: {e}"))?
     } else {
-        let target = Target { into_dest: spec.dest.is_dir() };
-        job.store.write_target(&job.id, target).map_err(|e| format!("cannot write {TARGET_FILE}: {e}"))?;
-        Some(target)
+        None
     };
-    Ok(resumed && spec.sources.len() == 1 && target.is_some_and(|t| !t.into_dest))
+    let target = match recorded {
+        Some(target) => target,
+        None => {
+            let target = Target { into_dest: spec.dest.is_dir() };
+            job.store.write_target(&job.id, target).map_err(|e| format!("cannot write {TARGET_FILE}: {e}"))?;
+            target
+        }
+    };
+    Ok(resumed && spec.sources.len() == 1 && !target.into_dest)
 }
 
 fn xcp_driver(driver: Driver) -> Drivers {
