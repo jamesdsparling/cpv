@@ -29,6 +29,7 @@ use libxcp::errors::Result;
     about = "A (partial) clone of the Unix `cp` command with progress and pluggable drivers.",
     version,
     args_conflicts_with_subcommands = true,
+    after_help = "A source named like a subcommand (e.g. `start`) must be written as `./start` for a plain copy.",
 )]
 pub struct Opts {
     /// Daemon subcommand; without one, an in-process copy of PATHS.
