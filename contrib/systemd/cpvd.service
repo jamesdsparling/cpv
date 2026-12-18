@@ -1,0 +1,13 @@
+[Unit]
+Description=cpv copy daemon
+Requires=cpvd.socket
+After=cpvd.socket
+
+[Service]
+Type=simple
+ExecStart=@bindir@/cpvd
+Restart=on-failure
+# Stopping the service interrupts running jobs; `cpv resume` continues them after a restart.
+
+[Install]
+Also=cpvd.socket

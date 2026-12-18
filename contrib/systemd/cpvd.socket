@@ -1,0 +1,10 @@
+[Unit]
+Description=cpv copy daemon socket
+
+[Socket]
+ListenStream=%t/cpv/cpvd.sock
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target
