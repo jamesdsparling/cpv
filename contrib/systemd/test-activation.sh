@@ -5,6 +5,7 @@
 set -eu
 cpvd=$1
 work=$(mktemp -d)
+pid=
 trap 'kill "$pid" 2>/dev/null || true; rm -rf "${work:?}"' EXIT
 sock="$work/run/cpv/cpvd.sock"
 mkdir -p "$work/run/cpv"
