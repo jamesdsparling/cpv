@@ -109,7 +109,10 @@ Requests (client to daemon), each with a client-chosen `"req"` id echoed in the 
 Replies: `{"v":1,"req":1,"ok":true,"job":"20261208-0007"}` or `{"v":1,"req":1,"ok":false,"error":"..."}`.
 `list` returns a summary per job (id, mode, sources, dest, state, totals, bytes done, speed, eta,
 created/started/ended times). `subscribe` streams the job's events from `from_seq` (0 = all history)
-and then live, until the job ends or the client disconnects.
+and then live, until the job ends or the client disconnects. A subscriber more than 4096 events
+behind is dropped: its stream ends with an error reply for the subscribe's `req`
+(`subscriber too slow: subscribe again with from_seq N`), and the connection takes requests again.
+A client that stops reading for 30 s is disconnected.
 
 ### Event format (also the on-disk history)
 
