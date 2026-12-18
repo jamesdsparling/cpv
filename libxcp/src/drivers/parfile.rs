@@ -143,7 +143,11 @@ fn copy_worker(
             Operation::Link(from, to) => {
                 info!("Worker[{:?}]: Symlink {:?} -> {:?}", thread::current().id(), from, to);
                 replace_link_target(&to, config)?;
-                let _r = symlink(&from, &to);
+                if let Err(e) = symlink(&from, &to) {
+                    updates.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
+                    error!("Error symlinking: {from:?} -> {to:?}; aborting.");
+                    return Err(e.into())
+                }
             }
 
             Operation::Special(from, to) => {
@@ -166,4 +170,48 @@ fn copy_worker(
     }
     debug!("Copy worker {:?} shutting down", thread::current().id());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    struct Recorder(Mutex<Vec<StatusUpdate>>);
+
+    impl StatusUpdater for Recorder {
+        fn send(&self, update: StatusUpdate) -> Result<()> {
+            self.0.lock().unwrap().push(update);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_symlink_fails_the_copy() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("link");
+        symlink("target", &src).unwrap();
+        let rodir = dir.path().join("ro");
+        fs::create_dir(&rodir).unwrap();
+        fs::set_permissions(&rodir, Permissions::from_mode(0o555)).unwrap();
+        if fs::write(rodir.join("probe"), b"").is_ok() {
+            eprintln!("skipping: read-only directory is writable (root?)");
+            return;
+        }
+        let dest = rodir.join("link");
+
+        let config = Arc::new(Config { workers: 1, ..Config::default() });
+        let updates = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let r = Driver::new(config).unwrap()
+            .copy(vec![src], &dest, updates.clone());
+
+        fs::set_permissions(&rodir, Permissions::from_mode(0o755)).unwrap();
+        assert!(r.is_err(), "symlink into a read-only directory should fail the copy");
+        assert!(updates.0.lock().unwrap().iter().any(|u| matches!(u, StatusUpdate::Error(_))),
+                "no StatusUpdate::Error sent");
+        assert!(dest.symlink_metadata().is_err());
+    }
 }
