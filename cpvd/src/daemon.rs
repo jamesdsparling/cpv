@@ -135,6 +135,10 @@ impl Daemon {
         for src in &spec.sources {
             libxcp::check_source_target(src, &spec.dest, &config).map_err(|e| e.to_string())?;
         }
+        // As the xcp CLI: libxcp would put the first source at `dest` and the rest inside it.
+        if spec.sources.len() > 1 && !spec.dest.is_dir() {
+            return Err("Multiple sources and destination is not a directory.".into());
+        }
         let dev = device_of(&spec.dest);
 
         let mut st = self.lock();
