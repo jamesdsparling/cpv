@@ -25,7 +25,7 @@ use rustix::{fs::{copy_file_range, seek, mknodat, FileType, Mode, RawMode, SeekF
 
 use crate::Extent;
 use crate::errors::{Error, Result};
-use crate::common::{copy_bytes_uspace, copy_range_uspace};
+use crate::common::{copy_all, copy_bytes_uspace, copy_range_uspace, SOURCE_SHRANK};
 
 // Wrapper for copy_file_range(2) that checks for non-fatal errors due
 // to limitations of the syscall.
@@ -50,10 +50,6 @@ fn try_copy_file_range(
         },
     }
 }
-
-/// Message for a source that ends before the length the copy expects,
-/// i.e. it was truncated or rewritten while being copied.
-const SOURCE_SHRANK: &str = "Source file ended prematurely (changed during copy).";
 
 /// File copy operation that defers file offset tracking to the
 /// underlying call.  On Linux this attempts to use
@@ -90,21 +86,6 @@ pub fn copy_file_offset(infd: &File, outfd: &File, bytes: u64, off: i64) -> Resu
         }
     })?;
     Ok(done as usize)
-}
-
-/// Call `step(done, rest)` until `bytes` are copied; `step` copies at
-/// most `rest` bytes and returns the count, which may be short. A 0
-/// return before the end means the source ended early (it shrank
-/// during the copy) and is an error, never a silent gap or a spin.
-fn copy_all(bytes: u64, mut step: impl FnMut(u64, u64) -> Result<usize>) -> Result<u64> {
-    let mut done: u64 = 0;
-    while done < bytes {
-        match step(done, bytes - done)? {
-            0 => return Err(Error::InvalidSource(SOURCE_SHRANK)),
-            n => done += n as u64,
-        }
-    }
-    Ok(done)
 }
 
 /// Guestimate if file is sparse; if it has less blocks that would be

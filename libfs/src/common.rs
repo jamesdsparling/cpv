@@ -28,6 +28,25 @@ use xattr::FileExt;
 use crate::errors::{Result, Error};
 use crate::{Extent, XATTR_SUPPORTED, copy_sparse, probably_sparse, copy_file_bytes};
 
+/// Message for a source that ends before the length the copy expects,
+/// i.e. it was truncated or rewritten while being copied.
+pub(crate) const SOURCE_SHRANK: &str = "Source file ended prematurely (changed during copy).";
+
+/// Call `step(done, rest)` until `bytes` are copied; `step` copies at
+/// most `rest` bytes and returns the count, which may be short. A 0
+/// return before the end means the source ended early (it shrank
+/// during the copy) and is an error, never a silent gap or a spin.
+pub(crate) fn copy_all(bytes: u64, mut step: impl FnMut(u64, u64) -> Result<usize>) -> Result<u64> {
+    let mut done: u64 = 0;
+    while done < bytes {
+        match step(done, bytes - done)? {
+            0 => return Err(Error::InvalidSource(SOURCE_SHRANK)),
+            n => done += n as u64,
+        }
+    }
+    Ok(done)
+}
+
 fn copy_xattr(infd: &File, outfd: &File) -> Result<()> {
     // FIXME: Flag for xattr.
     if XATTR_SUPPORTED {
@@ -191,19 +210,27 @@ pub fn is_same_file(src: &Path, dest: &Path) -> Result<bool> {
 /// Copy a file. This differs from [std::fs::copy] in that it looks
 /// for sparse blocks and skips them.
 pub fn copy_file(from: &Path, to: &Path) -> Result<u64> {
+    copy_file_with(from, to, copy_file_bytes)
+}
+
+/// [copy_file] with the non-sparse copy `step` (normally
+/// [copy_file_bytes]) passed in, so tests can make it return short.
+fn copy_file_with(
+    from: &Path,
+    to: &Path,
+    mut step: impl FnMut(&File, &File, u64) -> Result<usize>,
+) -> Result<u64> {
     let infd = File::open(from)?;
     let len = infd.metadata()?.len();
 
     let outfd = File::create(to)?;
     allocate_file(&outfd, len)?;
 
-    let total = if probably_sparse(&infd)? {
-        copy_sparse(&infd, &outfd)?
+    if probably_sparse(&infd)? {
+        copy_sparse(&infd, &outfd)
     } else {
-        copy_file_bytes(&infd, &outfd, len)? as u64
-    };
-
-    Ok(total)
+        copy_all(len, |_, rest| step(&infd, &outfd, rest))
+    }
 }
 
 /// Sync an open file to disk. Uses `fsync(2)`.
@@ -226,6 +253,44 @@ mod tests {
                 shared: false,
             }
         }
+    }
+
+    fn write_source(dir: &Path, size: usize) -> (std::path::PathBuf, Vec<u8>) {
+        let from = dir.join("from.bin");
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8 + 1).collect();
+        std::fs::write(&from, &data).unwrap();
+        (from, data)
+    }
+
+    #[test]
+    fn test_copy_file_short_steps() -> Result<()> {
+        let dir = tempdir()?;
+        let (from, data) = write_source(dir.path(), 300 * 1024);
+        let to = dir.path().join("to.bin");
+        let mut calls = 0;
+        let total = copy_file_with(&from, &to, |infd, outfd, rest| {
+            calls += 1;
+            copy_file_bytes(infd, outfd, rest.min(100 * 1024 + 7))
+        })?;
+        assert_eq!(total, data.len() as u64);
+        assert!(calls > 1, "the short step was retried");
+        assert_eq!(read(&to)?, data);
+        Ok(())
+    }
+
+    #[test]
+    fn test_copy_file_zero_step() -> Result<()> {
+        let dir = tempdir()?;
+        let (from, _) = write_source(dir.path(), 64 * 1024);
+        let to = dir.path().join("to.bin");
+        let mut calls = 0;
+        let err = copy_file_with(&from, &to, |infd, outfd, rest| {
+            calls += 1;
+            if calls == 1 { copy_file_bytes(infd, outfd, rest / 2) } else { Ok(0) }
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidSource(m) if m == SOURCE_SHRANK), "{err:?}");
+        Ok(())
     }
 
     #[test]
