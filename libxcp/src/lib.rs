@@ -93,6 +93,7 @@ pub mod control;
 pub mod drivers;
 pub mod errors;
 pub mod feedback;
+pub mod mover;
 
 // Internal
 mod backup;

@@ -211,16 +211,7 @@ pub fn tree_walker(
     let mut scanned_bytes = 0u64;
 
     for source in sources {
-        let sourcedir = source
-            .components()
-            .next_back()
-            .ok_or(XcpError::InvalidSource("Failed to find source directory name."))?;
-
-        let target_base = if dest.exists() && dest.is_dir() && !config.no_target_directory {
-            dest.join(sourcedir)
-        } else {
-            dest.to_path_buf()
-        };
+        let target_base = target_base(&source, dest, config)?;
         debug!("Target base is {target_base:?}");
 
         let gitignore = parse_ignore(&source, config)?;
@@ -313,6 +304,22 @@ pub fn tree_walker(
     Ok(())
 }
 
+/// Where `source` goes: inside `dest` if that is an existing directory
+/// (unless `no_target_directory`), otherwise `dest` itself.
+pub(crate) fn target_base(source: &Path, dest: &Path, config: &Config) -> Result<PathBuf> {
+    let sourcedir = source
+        .components()
+        .next_back()
+        .ok_or(XcpError::InvalidSource("Failed to find source directory name."))?;
+
+    let base = if dest.exists() && dest.is_dir() && !config.no_target_directory {
+        dest.join(sourcedir)
+    } else {
+        dest.to_path_buf()
+    };
+    Ok(base)
+}
+
 /// Whether the conflict policy skips copying `from` (a non-directory
 /// with metadata `meta`) onto `target`; `None` means copy it.
 fn skip_reason(from: &Path, meta: &Metadata, target: &Path, config: &Config) -> Result<Option<SkipReason>> {
@@ -389,6 +396,6 @@ pub(crate) fn replace_link_target(to: &Path, config: &Config) -> Result<()> {
     }
 }
 
-fn empty_path(path: &Path) -> bool {
+pub(crate) fn empty_path(path: &Path) -> bool {
     *path == PathBuf::new()
 }

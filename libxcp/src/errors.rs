@@ -46,6 +46,9 @@ pub enum XcpError {
     #[error("Failed to reflink file and 'always' was specified: {0}")]
     ReflinkFailed(String),
 
+    #[error("Verification failed, source kept: {0}")]
+    VerifyFailed(PathBuf),
+
     #[error("Unknown driver: {0}")]
     UnknownDriver(String),
 

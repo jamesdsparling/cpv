@@ -1,0 +1,659 @@
+//! Move mode: move sources to a destination instead of copying them.
+//!
+//! [move_with_control()] handles each top-level source in turn:
+//!
+//! * If the source and the destination's parent directory are on the
+//!   same device (`st_dev`), the source is renamed
+//!   ([libfs::rename_noreplace()]). A renamed tree is reported like a
+//!   single copied file: `Size`, `FileStart`, `Copied` (all its bytes at
+//!   once) and `FileEnd`, with the source path and the total size of
+//!   its regular files. A rename never replaces an existing destination;
+//!   if one exists the source is copied instead, so the
+//!   [Conflict](crate::config::Conflict) policy applies per file.
+//! * The other sources are copied by the driver as usual. Only after the
+//!   whole copy finished without errors are the sources deleted: each
+//!   file once its destination passed [Verify], then directories bottom
+//!   up. A source whose destination was kept by
+//!   [Conflict::Skip](crate::config::Conflict::Skip) is not deleted, nor
+//!   one that `.gitignore` excluded from the copy; directories still
+//!   holding such files stay too. A file that fails verification is kept
+//!   and reported as [XcpError::VerifyFailed].
+//!
+//! `ScanDone` counts the renamed files and bytes as well as the copied
+//! ones. A cancel or an error during the copy deletes nothing, so a
+//! cancelled move never loses data; a cancel during the delete phase
+//! stops it with the remaining sources in place.
+//!
+//! Sources are not renamed (but copied) when `dereference` is set, or
+//! for a directory when `gitignore` is set, so that both give the same
+//! result as a copy across devices.
+
+use std::collections::HashSet;
+use std::fs::{read_link, remove_dir, remove_file, File, Metadata};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use libfs::rename_noreplace;
+use log::{debug, info, warn};
+use walkdir::WalkDir;
+
+use crate::config::{Config, Verify};
+use crate::control::JobControl;
+use crate::drivers::CopyDriver;
+use crate::errors::{Result, XcpError};
+use crate::feedback::{SkipReason, StatusUpdate, StatusUpdater};
+use crate::operations::{empty_path, target_base};
+use crate::paths::{ignore_filter, parse_ignore};
+
+/// Move `sources` to `dest` with `driver` (loaded with the same
+/// `config`); see the module documentation. `dest` follows the same
+/// rules as for [CopyDriver::copy()]; with several sources it must be
+/// an existing directory. Blocks until done, like a copy.
+pub fn move_with_control<D: CopyDriver + ?Sized>(
+    driver: &D,
+    config: &Config,
+    sources: Vec<PathBuf>,
+    dest: &Path,
+    stats: Arc<dyn StatusUpdater>,
+    control: JobControl,
+    verify: Verify,
+) -> Result<()> {
+    move_sources(driver, config, sources, dest, stats, control, verify, true)
+}
+
+/// Totals of the renamed trees, added to the copy's `ScanDone`.
+#[derive(Default)]
+struct Renamed {
+    files: u64,
+    bytes: u64,
+}
+
+/// Passes the copy's events on, adding the renamed totals to `ScanDone`
+/// and noting what the delete phase must leave alone.
+struct MoveUpdater {
+    inner: Arc<dyn StatusUpdater>,
+    renamed: Renamed,
+    kept: Mutex<HashSet<PathBuf>>,
+    errors: AtomicU64,
+}
+
+impl StatusUpdater for MoveUpdater {
+    fn send(&self, update: StatusUpdate) -> Result<()> {
+        let update = match update {
+            StatusUpdate::ScanDone { files, bytes } => StatusUpdate::ScanDone {
+                files: files + self.renamed.files,
+                bytes: bytes + self.renamed.bytes,
+            },
+            StatusUpdate::Skipped { path, reason: SkipReason::Exists } => {
+                self.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone());
+                StatusUpdate::Skipped { path, reason: SkipReason::Exists }
+            }
+            StatusUpdate::Error(e) => {
+                self.errors.fetch_add(1, Ordering::Relaxed);
+                StatusUpdate::Error(e)
+            }
+            other => other,
+        };
+        self.inner.send(update)
+    }
+}
+
+/// [move_with_control()]; `allow_rename` false forces the copy path
+/// (for tests on a single device).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn move_sources<D: CopyDriver + ?Sized>(
+    driver: &D,
+    config: &Config,
+    sources: Vec<PathBuf>,
+    dest: &Path,
+    stats: Arc<dyn StatusUpdater>,
+    control: JobControl,
+    verify: Verify,
+    allow_rename: bool,
+) -> Result<()> {
+    if sources.len() > 1 && !dest.is_dir() {
+        return Err(XcpError::InvalidDestination("Multiple sources and destination is not a directory.").into());
+    }
+
+    // Work out every target before anything moves: the first move may
+    // create `dest`, which would change where later sources go.
+    let mut planned = Vec::with_capacity(sources.len());
+    for source in sources {
+        let target = target_base(&source, dest, config)?;
+        check_not_inside(&source, &target)?;
+        planned.push((source, target));
+    }
+
+    let mut renamed = Renamed::default();
+    let mut to_copy = Vec::new();
+    for (source, target) in planned {
+        control.check()?;
+        if allow_rename && can_rename(&source, &target, config)? {
+            let started = Instant::now();
+            if rename_noreplace(&source, &target)? {
+                info!("Renamed {source:?} -> {target:?}");
+                let (files, bytes) = tree_size(&target)?;
+                renamed.files += files;
+                renamed.bytes += bytes;
+                stats.send(StatusUpdate::Size(bytes))?;
+                stats.send(StatusUpdate::FileStart { path: source.clone(), size: bytes })?;
+                stats.send(StatusUpdate::Copied(bytes))?;
+                stats.send(StatusUpdate::FileEnd { path: source, size: bytes, elapsed: started.elapsed() })?;
+                continue;
+            }
+            debug!("Cannot rename {source:?} -> {target:?}; copying");
+        }
+        to_copy.push((source, target));
+    }
+
+    if to_copy.is_empty() {
+        stats.send(StatusUpdate::ScanDone { files: renamed.files, bytes: renamed.bytes })?;
+        return Ok(());
+    }
+
+    let updater = Arc::new(MoveUpdater {
+        inner: stats.clone(),
+        renamed,
+        kept: Mutex::new(HashSet::new()),
+        errors: AtomicU64::new(0),
+    });
+    let copy_sources = to_copy.iter().map(|(s, _)| s.clone()).collect();
+    driver.copy_with_control(copy_sources, dest, updater.clone(), control.clone())?;
+    let errors = updater.errors.load(Ordering::Relaxed);
+    if errors > 0 {
+        return Err(XcpError::CopyError(format!("{errors} error(s) during the copy; sources not deleted")).into());
+    }
+
+    let kept = std::mem::take(&mut *updater.kept.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut first_failed = None;
+    for (source, target) in to_copy {
+        delete_source(&source, &target, config, &kept, verify, &stats, &control, &mut first_failed)?;
+    }
+    match first_failed {
+        Some(path) => Err(XcpError::VerifyFailed(path).into()),
+        None => Ok(()),
+    }
+}
+
+/// Refuse to move a directory into itself.
+fn check_not_inside(source: &Path, target: &Path) -> Result<()> {
+    let Ok(src) = source.canonicalize() else {
+        // A missing source fails in the copy with its own error.
+        return Ok(());
+    };
+    let parent = match target.parent() {
+        Some(p) if !empty_path(p) => p,
+        _ => Path::new("."),
+    };
+    let Ok(parent) = parent.canonicalize() else {
+        return Ok(());
+    };
+    let resolved = match target.file_name() {
+        Some(name) => parent.join(name),
+        None => parent,
+    };
+    if resolved.starts_with(&src) {
+        return Err(XcpError::InvalidDestination("Cannot move a source into itself.").into());
+    }
+    Ok(())
+}
+
+/// Whether to try a rename: same device, and no option that makes the
+/// copy differ from the source tree.
+fn can_rename(source: &Path, target: &Path, config: &Config) -> Result<bool> {
+    if config.dereference {
+        return Ok(false);
+    }
+    let smeta = source.symlink_metadata()?;
+    if config.gitignore && smeta.is_dir() {
+        return Ok(false);
+    }
+    let parent = match target.parent() {
+        Some(p) if !empty_path(p) => p,
+        _ => Path::new("."),
+    };
+    let same = parent.metadata().is_ok_and(|m| m.dev() == smeta.dev());
+    Ok(same)
+}
+
+/// Number and total size of the regular files under `path` (or `path`
+/// itself), not following symlinks.
+fn tree_size(path: &Path) -> Result<(u64, u64)> {
+    let (mut files, mut bytes) = (0, 0);
+    for entry in WalkDir::new(path).follow_root_links(false) {
+        let meta = entry?.metadata()?;
+        if meta.is_file() {
+            files += 1;
+            bytes += meta.len();
+        }
+    }
+    Ok((files, bytes))
+}
+
+/// Delete the copied tree `source`: files whose `target` passes
+/// `verify`, then directories bottom up, as far as they are empty.
+#[allow(clippy::too_many_arguments)]
+fn delete_source(
+    source: &Path,
+    target_base: &Path,
+    config: &Config,
+    kept: &HashSet<PathBuf>,
+    verify: Verify,
+    stats: &Arc<dyn StatusUpdater>,
+    control: &JobControl,
+    first_failed: &mut Option<PathBuf>,
+) -> Result<()> {
+    let gitignore = parse_ignore(source, config)?;
+    let mut dirs = Vec::new();
+    for entry in WalkDir::new(source).follow_root_links(false)
+        .into_iter()
+        .filter_entry(|e| ignore_filter(e, &gitignore))
+    {
+        control.check()?;
+        let epath = entry?.into_path();
+        // As the walker in operations.rs: `from` is what was copied,
+        // `epath` is what the move deletes.
+        let from = if config.dereference { epath.canonicalize()? } else { epath.clone() };
+        let rel = epath.strip_prefix(source)?;
+        let target = if empty_path(rel) { target_base.to_path_buf() } else { target_base.join(rel) };
+        let meta = from.symlink_metadata()?;
+
+        if meta.is_dir() {
+            dirs.push(epath);
+            continue;
+        }
+        if kept.contains(&from) {
+            debug!("Keeping {epath:?}: destination kept by the conflict policy");
+            continue;
+        }
+        if verified(&from, &meta, &target, verify, control)? {
+            debug!("Deleting moved source {epath:?}");
+            remove_file(&epath)?;
+        } else {
+            warn!("Verification of {from:?} -> {target:?} failed; keeping the source");
+            stats.send(StatusUpdate::Error(XcpError::VerifyFailed(from.clone())))?;
+            first_failed.get_or_insert(from);
+        }
+    }
+
+    for dir in dirs.iter().rev() {
+        control.check()?;
+        match remove_dir(dir) {
+            Ok(()) => debug!("Deleted moved directory {dir:?}"),
+            Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {
+                info!("Keeping {dir:?}: it still holds files that were not moved");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Whether `target` is a faithful copy of `from` (metadata `meta`).
+fn verified(from: &Path, meta: &Metadata, target: &Path, verify: Verify, control: &JobControl) -> Result<bool> {
+    let Ok(tmeta) = target.symlink_metadata() else {
+        return Ok(false);
+    };
+    let (sft, tft) = (meta.file_type(), tmeta.file_type());
+    let ok = if sft.is_file() {
+        tft.is_file() && meta.len() == tmeta.len()
+            && (verify == Verify::Size || same_contents(from, target, control)?)
+    } else if sft.is_symlink() {
+        tft.is_symlink() && read_link(from)? == read_link(target)?
+    } else {
+        // Sockets, fifos, devices: recreated with the same type.
+        sft.is_socket() == tft.is_socket() && sft.is_fifo() == tft.is_fifo()
+            && sft.is_char_device() == tft.is_char_device()
+            && sft.is_block_device() == tft.is_block_device()
+    };
+    Ok(ok)
+}
+
+/// Compare two regular files byte for byte, checking `control` before
+/// each chunk.
+fn same_contents(a: &Path, b: &Path, control: &JobControl) -> Result<bool> {
+    const CHUNK: usize = 1 << 20;
+    let (mut fa, mut fb) = (File::open(a)?, File::open(b)?);
+    let (mut ba, mut bb) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
+    loop {
+        control.check()?;
+        let na = read_full(&mut fa, &mut ba)?;
+        let nb = read_full(&mut fb, &mut bb)?;
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Read until `buf` is full or the file ends.
+fn read_full(f: &mut File, buf: &mut [u8]) -> Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..])? {
+            0 => break,
+            r => n += r,
+        }
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, create_dir_all, write};
+    use std::os::unix::fs::{symlink, MetadataExt};
+    use std::sync::Mutex;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::config::Conflict;
+    use crate::control::is_cancelled_error;
+    use crate::drivers::{load_driver, Drivers};
+
+    /// Records events; optionally tampers with a destination or cancels.
+    #[derive(Default)]
+    struct Recorder {
+        events: Mutex<Vec<String>>,
+        scan_done: Mutex<Option<(u64, u64)>>,
+        /// On `FileEnd` of a source named `.0`, overwrite destination `.1`.
+        tamper: Option<(String, PathBuf, Vec<u8>)>,
+        cancel_on_copied: Option<JobControl>,
+    }
+
+    impl StatusUpdater for Recorder {
+        fn send(&self, update: StatusUpdate) -> Result<()> {
+            let ev = match &update {
+                StatusUpdate::Copied(_) => {
+                    if let Some(c) = &self.cancel_on_copied {
+                        c.cancel();
+                    }
+                    "Copied".to_string()
+                }
+                StatusUpdate::Size(_) => "Size".to_string(),
+                StatusUpdate::ScanDone { files, bytes } => {
+                    *self.scan_done.lock().unwrap() = Some((*files, *bytes));
+                    "ScanDone".to_string()
+                }
+                StatusUpdate::FileStart { .. } => "FileStart".to_string(),
+                StatusUpdate::FileEnd { path, .. } => {
+                    if let Some((name, dest, data)) = &self.tamper
+                        && path.file_name().unwrap() == name.as_str()
+                    {
+                        write(dest, data)?;
+                    }
+                    "FileEnd".to_string()
+                }
+                StatusUpdate::Skipped { .. } => "Skipped".to_string(),
+                StatusUpdate::Error(e) => format!("Error: {e}"),
+            };
+            self.events.lock().unwrap().push(ev);
+            Ok(())
+        }
+    }
+
+    impl Recorder {
+        fn errors(&self) -> Vec<String> {
+            self.events.lock().unwrap().iter().filter(|e| e.starts_with("Error")).cloned().collect()
+        }
+    }
+
+    /// src/{a (5 bytes), sub/b (3 bytes), sub/link -> a}
+    fn make_tree(root: &Path) -> PathBuf {
+        let src = root.join("src");
+        create_dir_all(src.join("sub")).unwrap();
+        write(src.join("a"), "aaaaa").unwrap();
+        write(src.join("sub/b"), "bbb").unwrap();
+        symlink("../a", src.join("sub/link")).unwrap();
+        src
+    }
+
+    fn check_moved(dest: &Path) {
+        assert_eq!(fs::read(dest.join("a")).unwrap(), b"aaaaa");
+        assert_eq!(fs::read(dest.join("sub/b")).unwrap(), b"bbb");
+        assert_eq!(read_link(dest.join("sub/link")).unwrap(), Path::new("../a"));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        drv: Drivers,
+        config: Config,
+        sources: Vec<PathBuf>,
+        dest: &Path,
+        rec: &Arc<Recorder>,
+        control: JobControl,
+        verify: Verify,
+        allow_rename: bool,
+    ) -> Result<()> {
+        let config = Arc::new(Config { workers: 2, ..config });
+        let driver = load_driver(drv, &config)?;
+        let stats: Arc<dyn StatusUpdater> = rec.clone();
+        move_sources(&*driver, &config, sources, dest, stats, control, verify, allow_rename)
+    }
+
+    fn drivers() -> Vec<Drivers> {
+        vec![Drivers::ParFile, #[cfg(feature = "parblock")] Drivers::ParBlock]
+    }
+
+    #[test]
+    fn same_device_renames_tree() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let src = make_tree(tmp.path());
+        let ino = fs::metadata(src.join("a"))?.ino();
+        let dest = tmp.path().join("dest");
+        create_dir_all(&dest)?;
+        let rec = Arc::new(Recorder::default());
+
+        run(Drivers::ParFile, Config::default(), vec![src.clone()], &dest, &rec, JobControl::new(), Verify::Size, true)?;
+
+        assert!(!src.exists());
+        check_moved(&dest.join("src"));
+        assert_eq!(fs::metadata(dest.join("src/a"))?.ino(), ino, "renamed, not copied");
+        assert_eq!(*rec.events.lock().unwrap(), ["Size", "FileStart", "Copied", "FileEnd", "ScanDone"]);
+        assert_eq!(*rec.scan_done.lock().unwrap(), Some((2, 8)));
+        Ok(())
+    }
+
+    #[test]
+    fn same_device_renames_file_to_new_name() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let src = tmp.path().join("f");
+        write(&src, "data")?;
+        let dest = tmp.path().join("g");
+        let rec = Arc::new(Recorder::default());
+
+        run(Drivers::ParFile, Config::default(), vec![src.clone()], &dest, &rec, JobControl::new(), Verify::Size, true)?;
+
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dest)?, b"data");
+        assert_eq!(*rec.scan_done.lock().unwrap(), Some((1, 4)));
+        Ok(())
+    }
+
+    #[test]
+    fn copy_then_delete() -> Result<()> {
+        for drv in drivers() {
+            for verify in [Verify::Size, Verify::Contents] {
+                let tmp = TempDir::new()?;
+                let src = make_tree(tmp.path());
+                let ino = fs::metadata(src.join("a"))?.ino();
+                let dest = tmp.path().join("dest");
+                create_dir_all(&dest)?;
+                let rec = Arc::new(Recorder::default());
+
+                run(drv, Config::default(), vec![src.clone()], &dest, &rec, JobControl::new(), verify, false)?;
+
+                assert!(!src.exists(), "{drv:?}: source tree deleted");
+                check_moved(&dest.join("src"));
+                assert_ne!(fs::metadata(dest.join("src/a"))?.ino(), ino, "copied, not renamed");
+                assert_eq!(*rec.scan_done.lock().unwrap(), Some((2, 8)));
+                assert!(rec.errors().is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn existing_destination_falls_back_to_copy() -> Result<()> {
+        // A rename never replaces: an existing target directory is merged
+        // by the copy, then the source is deleted.
+        let tmp = TempDir::new()?;
+        let src = make_tree(tmp.path());
+        let dest = tmp.path().join("dest");
+        create_dir_all(dest.join("src"))?;
+        write(dest.join("src/other"), "o")?;
+        let rec = Arc::new(Recorder::default());
+
+        run(Drivers::ParFile, Config::default(), vec![src.clone()], &dest, &rec, JobControl::new(), Verify::Size, true)?;
+
+        assert!(!src.exists());
+        check_moved(&dest.join("src"));
+        assert!(dest.join("src/other").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn skipped_sources_are_kept() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let src = make_tree(tmp.path());
+        let dest = tmp.path().join("dest");
+        create_dir_all(dest.join("src/sub"))?;
+        write(dest.join("src/sub/b"), "old")?;
+        let rec = Arc::new(Recorder::default());
+        let config = Config { conflict: Conflict::Skip, ..Config::default() };
+
+        run(Drivers::ParFile, config, vec![src.clone()], &dest, &rec, JobControl::new(), Verify::Size, false)?;
+
+        assert_eq!(fs::read(dest.join("src/sub/b"))?, b"old");
+        assert_eq!(fs::read(src.join("sub/b"))?, b"bbb", "skipped source kept");
+        assert!(!src.join("a").exists());
+        assert!(!src.join("sub/link").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn gitignored_files_stay() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let src = make_tree(tmp.path());
+        write(src.join(".gitignore"), "a\n")?;
+        let dest = tmp.path().join("dest");
+        create_dir_all(&dest)?;
+        let rec = Arc::new(Recorder::default());
+        let config = Config { gitignore: true, ..Config::default() };
+
+        // Same device, but gitignore makes it a copy.
+        run(Drivers::ParFile, config, vec![src.clone()], &dest, &rec, JobControl::new(), Verify::Size, true)?;
+
+        assert!(!dest.join("src/a").exists());
+        assert!(src.join("a").exists(), "ignored file not moved");
+        assert!(!src.join("sub").exists());
+        assert!(dest.join("src/sub/b").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_failure_keeps_source() -> Result<()> {
+        // Size: the destination grows; Contents: same size, other bytes.
+        for (verify, data) in [(Verify::Size, b"bbbb".to_vec()), (Verify::Contents, b"xxx".to_vec())] {
+            let tmp = TempDir::new()?;
+            let src = make_tree(tmp.path());
+            let dest = tmp.path().join("dest");
+            create_dir_all(&dest)?;
+            let tamper = Some(("b".to_string(), dest.join("src/sub/b"), data));
+            let rec = Arc::new(Recorder { tamper, ..Recorder::default() });
+
+            let r = run(Drivers::ParFile, Config::default(), vec![src.clone()], &dest, &rec, JobControl::new(), verify, false);
+
+            let err = r.unwrap_err();
+            assert!(matches!(err.downcast_ref::<XcpError>(), Some(XcpError::VerifyFailed(_))), "{verify:?}: {err}");
+            assert_eq!(rec.errors().len(), 1);
+            assert_eq!(fs::read(src.join("sub/b"))?, b"bbb", "{verify:?}: source kept");
+            assert!(!src.join("a").exists(), "{verify:?}: verified files deleted");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn size_verify_misses_same_size_change() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let src = make_tree(tmp.path());
+        let dest = tmp.path().join("dest");
+        create_dir_all(&dest)?;
+        let tamper = Some(("b".to_string(), dest.join("src/sub/b"), b"xxx".to_vec()));
+        let rec = Arc::new(Recorder { tamper, ..Recorder::default() });
+
+        run(Drivers::ParFile, Config::default(), vec![src.clone()], &dest, &rec, JobControl::new(), Verify::Size, false)?;
+        assert!(!src.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_move_deletes_nothing() -> Result<()> {
+        for drv in drivers() {
+            let tmp = TempDir::new()?;
+            let src = make_tree(tmp.path());
+            let dest = tmp.path().join("dest");
+            create_dir_all(&dest)?;
+            let control = JobControl::new();
+            let rec = Arc::new(Recorder { cancel_on_copied: Some(control.clone()), ..Recorder::default() });
+
+            let r = run(drv, Config::default(), vec![src.clone()], &dest, &rec, control, Verify::Size, false);
+
+            assert!(is_cancelled_error(&r.unwrap_err()));
+            check_moved(&src);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_copy_deletes_nothing() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let src = make_tree(tmp.path());
+        let dest = tmp.path().join("dest");
+        create_dir_all(dest.join("src/sub"))?;
+        write(dest.join("src/sub/b"), "old")?;
+        let rec = Arc::new(Recorder::default());
+        let config = Config { conflict: Conflict::Abort, ..Config::default() };
+
+        let r = run(Drivers::ParFile, config, vec![src.clone()], &dest, &rec, JobControl::new(), Verify::Size, true);
+
+        assert!(r.is_err());
+        check_moved(&src);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_move_into_itself() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let src = make_tree(tmp.path());
+        let rec = Arc::new(Recorder::default());
+
+        let r = run(Drivers::ParFile, Config::default(), vec![src.clone()], &src.join("sub"), &rec, JobControl::new(), Verify::Size, false);
+
+        assert!(matches!(r.unwrap_err().downcast_ref::<XcpError>(), Some(XcpError::InvalidDestination(_))));
+        check_moved(&src);
+        assert!(!src.join("sub/src").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn several_sources_need_a_directory() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        write(&a, "a")?;
+        write(&b, "b")?;
+        let rec = Arc::new(Recorder::default());
+
+        let r = run(Drivers::ParFile, Config::default(), vec![a.clone(), b.clone()], &tmp.path().join("none"), &rec, JobControl::new(), Verify::Size, true);
+
+        assert!(r.is_err());
+        assert!(a.exists() && b.exists());
+        Ok(())
+    }
+}

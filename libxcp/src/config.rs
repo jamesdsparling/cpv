@@ -118,6 +118,31 @@ impl FromStr for Conflict {
     }
 }
 
+/// How a move checks each copied file before deleting its source; see
+/// [crate::mover]. [FromStr] is supported.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Verify {
+    /// The destination has the source's type and size (the same link
+    /// text for symlinks). The default.
+    #[default]
+    Size,
+    /// As `Size`, and the contents of regular files are read on both
+    /// sides and compared byte for byte.
+    Contents,
+}
+
+impl FromStr for Verify {
+    type Err = XcpError;
+
+    fn from_str(s: &str) -> result::Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "size" => Ok(Verify::Size),
+            "contents" => Ok(Verify::Contents),
+            _ => Err(XcpError::InvalidArguments(format!("Unexpected value for 'verify': {s}"))),
+        }
+    }
+}
+
 /// A structure defining the runtime options for copy-drivers. This
 /// would normally be passed to `load_driver()`.
 #[derive(Clone, Debug)]
