@@ -77,7 +77,9 @@ pub fn copy_file_bytes(infd: &File, outfd: &File, bytes: u64) -> Result<usize> {
 /// and falls back to user-space if that is not available.
 ///
 /// Copies all `bytes`, retrying short returns; end of file before then
-/// is an error (the source shrank during the copy).
+/// is an error (the source shrank during the copy). Callers must not
+/// ask for bytes past the source's length: clip ranges such as FIEMAP
+/// extents, which can end past end of file, to the file length first.
 pub fn copy_file_offset(infd: &File, outfd: &File, bytes: u64, off: i64) -> Result<usize> {
     let mut done: u64 = 0;
     while done < bytes {

@@ -188,6 +188,17 @@ fn queue_file_blocks(
     r
 }
 
+// FIEMAP rounds the last extent up to the block size and reports
+// extents allocated past end of file (fallocate KEEP_SIZE); copy only
+// the part inside the file.
+fn clip_extent(ext: Range<u64>, len: u64) -> Option<Range<u64>> {
+    if ext.start >= len {
+        None
+    } else {
+        Some(ext.start..cmp::min(ext.end, len))
+    }
+}
+
 fn queue_handle_blocks(
     harc: &Arc<CopyHandle>,
     pool: &ThreadPool,
@@ -210,7 +221,9 @@ fn queue_handle_blocks(
             let sparse_map = merge_extents(extents)?;
             let mut queued = 0;
             for ext in sparse_map {
-                queued += queue_file_range(harc, ext.into(), pool, status_channel)?;
+                if let Some(range) = clip_extent(ext.into(), len) {
+                    queued += queue_file_range(harc, range, pool, status_channel)?;
+                }
             }
             // The holes are not copied; count them as done.
             if len > queued {
@@ -303,4 +316,60 @@ fn dispatch_worker(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, OpenOptions};
+    use std::io::{Seek, SeekFrom, Write};
+    use tempfile::TempDir;
+    use crate::config::Reflink;
+
+    struct Discard;
+
+    impl StatusUpdater for Discard {
+        fn send(&self, _update: StatusUpdate) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn clip_extent_to_file_length() {
+        assert_eq!(clip_extent(0..4096, 10000), Some(0..4096));
+        assert_eq!(clip_extent(8192..12288, 10000), Some(8192..10000));
+        assert_eq!(clip_extent(10000..12288, 10000), None);
+        assert_eq!(clip_extent(16384..20480, 10000), None);
+    }
+
+    // FIEMAP rounds the last extent of a sparse file up past end of
+    // file; that block must not be asked for. (Skips where FIEMAP is
+    // unsupported, e.g. tmpfs.)
+    #[test]
+    fn sparse_file_with_partial_last_block() -> Result<()> {
+        let dir = TempDir::new()?;
+        let src = dir.path().join("sparse");
+        let dest = dir.path().join("copy");
+        let tail = vec![0x5au8; 1808];
+        {
+            let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(&src)?;
+            f.seek(SeekFrom::Start(1024 * 1024))?;
+            f.write_all(&tail)?;
+        }
+        let infd = fs::File::open(&src)?;
+        if !probably_sparse(&infd)? || map_extents(&infd)?.is_none() {
+            eprintln!("skipping: no sparse file or FIEMAP here");
+            return Ok(());
+        }
+
+        let config = Arc::new(Config { workers: 1, reflink: Reflink::Never, ..Config::default() });
+        let updates: Arc<dyn StatusUpdater> = Arc::new(Discard);
+        Driver::new(config)?.copy(vec![src.clone()], &dest, updates)?;
+
+        let data = fs::read(&dest)?;
+        assert_eq!(data.len(), 1024 * 1024 + tail.len());
+        assert!(data[..1024 * 1024].iter().all(|&b| b == 0));
+        assert_eq!(&data[1024 * 1024..], &tail[..]);
+        Ok(())
+    }
 }
