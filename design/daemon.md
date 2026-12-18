@@ -139,6 +139,13 @@ so a replay draws the graph exactly as it was drawn live:
   (`events.jsonl.gz`).
 - New event kinds may be added within `v: 1`; clients ignore kinds they do not know. Renaming or
   removing a field bumps `v`.
+- Paths (`sources`, `dest`, `path`, in requests, events and `list` summaries) are JSON strings when
+  they are valid UTF-8. A file name in another encoding (`café.flac` in Latin-1, common in old music
+  libraries) is carried losslessly as its raw bytes instead: `"path":{"bytes":[47,97,47,99,97,102,233]}`
+  is `/a/caf\xe9`. Readers accept both forms; a client shows such a path lossily
+  (`to_string_lossy`).
+- Each history line is encoded whole before it is written, so an event that cannot be encoded
+  never leaves a partial line behind.
 
 ### Job lifecycle
 
