@@ -342,6 +342,7 @@ impl From<&Opts> for Config {
             reflink: opts.reflink,
             backup: opts.backup,
             resume_paths: None,
+            keep_going: false,
         }
     }
 }
