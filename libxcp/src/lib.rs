@@ -100,6 +100,8 @@ mod backup;
 mod operations;
 mod paths;
 
+pub use operations::check_source_target;
+
 #[cfg(test)]
 #[allow(unused)]
 mod tests {

@@ -17,7 +17,7 @@
 use std::os::unix::fs::{chown, MetadataExt};
 use std::{cmp, thread};
 use std::fs::{self, canonicalize, create_dir_all, read_link, remove_file, File, Metadata, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -340,6 +340,58 @@ pub(crate) fn target_base(source: &Path, dest: &Path, config: &Config) -> Result
         dest.to_path_buf()
     };
     Ok(base)
+}
+
+/// Refuses to copy `source` to `dest` when its target (see [target_base])
+/// is the source itself, or, for a directory, lies inside it: the copy
+/// would overwrite the source with itself or descend into what it creates.
+/// Compares device and inode, so `.`, `..`, symlinks and bind mounts in
+/// either path do not hide it. Call it for each source before a copy.
+pub fn check_source_target(source: &Path, dest: &Path, config: &Config) -> Result<()> {
+    let target = resolve_path(&target_base(source, dest, config)?)?;
+    let Ok(smeta) = source.metadata() else {
+        // A dangling symlink: copied as a link, nothing is read through it.
+        return Ok(());
+    };
+    let same = |p: &Path| p.metadata().is_ok_and(|m| m.dev() == smeta.dev() && m.ino() == smeta.ino());
+    if same(&target) {
+        return Err(XcpError::InvalidArguments(format!(
+            "Source is same as destination: {} would be copied onto itself ({})",
+            source.display(), target.display()
+        )).into());
+    }
+    // The walk descends only into a directory, not a symlink to one.
+    if source.symlink_metadata()?.is_dir() {
+        if let Some(anc) = target.ancestors().skip(1).find(|a| same(a)) {
+            return Err(XcpError::InvalidArguments(format!(
+                "Cannot copy a directory into itself: {} would go to {}, inside {}",
+                source.display(), target.display(), anc.display()
+            )).into());
+        }
+    }
+    Ok(())
+}
+
+/// `path` made absolute with every existing part resolved (symlinks, `.`
+/// and `..`); the parts that do not exist yet are appended as they are.
+fn resolve_path(path: &Path) -> Result<PathBuf> {
+    let mut out = std::env::current_dir()?;
+    for c in path.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => out = PathBuf::from(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(n) => {
+                out.push(n);
+                if let Ok(real) = canonicalize(&out) {
+                    out = real;
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Whether the conflict policy skips copying `from` (a non-directory

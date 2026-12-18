@@ -25,6 +25,7 @@ use std::sync::Arc;
 use glob::{glob, Paths};
 use libxcp::config::{Config, Reflink};
 use libxcp::drivers::load_driver;
+use libxcp::check_source_target;
 use libxcp::errors::{Result, XcpError};
 use libxcp::feedback::{ChannelUpdater, StatusUpdate, StatusUpdater};
 use log::{error, info, warn};
@@ -117,6 +118,7 @@ fn main() -> Result<()> {
     }
 
     // Sanity-check all sources up-front
+    let config = Arc::new(Config::from(&opts));
     for source in &sources {
         info!("Copying source {source:?} to {dest:?}");
         let metadata = source.symlink_metadata().map_err(|_|
@@ -126,30 +128,12 @@ fn main() -> Result<()> {
         if metadata.is_dir() && !opts.recursive {
             return Err(XcpError::InvalidSource("Source is directory and --recursive not specified.").into());
         }
-        if source == &dest {
-            return Err(XcpError::InvalidSource("Cannot copy a directory into itself").into());
-        }
-
-        let sourcedir = source
-            .components()
-            .next_back()
-            .ok_or(XcpError::InvalidSource("Failed to find source directory name."))?;
-
-        let target_base = if dest.exists() && dest.is_dir() && !opts.no_target_directory {
-            dest.join(sourcedir)
-        } else {
-            dest.to_path_buf()
-        };
-
-        if source == &target_base {
-            return Err(XcpError::InvalidSource("Source is same as destination").into());
-        }
+        check_source_target(source, &dest, &config)?;
     }
 
 
     // ========== Start copy ============
 
-    let config = Arc::new(Config::from(&opts));
     let driver = load_driver(opts.driver, &config)?;
 
     let updater = ChannelUpdater::new(&config);
