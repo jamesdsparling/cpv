@@ -305,6 +305,40 @@ fn bad_requests_are_refused() {
 }
 
 #[test]
+fn copy_onto_or_into_its_source_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+
+    // Into its own parent: every target is the file itself (overwrite would zero it).
+    let e = c.err(Op::Start(spec(&[&src], tmp.path())));
+    assert!(e.contains("onto itself"), "{e}");
+    // The same through `.` and `..`, and through a symlink to the parent.
+    let e = c.err(Op::Start(spec(&[&src], &src.join("sub/../."))));
+    assert!(e.contains("itself"), "{e}");
+    std::os::unix::fs::symlink(tmp.path(), tmp.path().join("link")).unwrap();
+    let e = c.err(Op::Start(spec(&[&tmp.path().join("link/src")], tmp.path())));
+    assert!(e.contains("onto itself"), "{e}");
+    let e = c.err(Op::Start(spec(&[&src.join("a.txt")], &tmp.path().join("link/src/a.txt"))));
+    assert!(e.contains("onto itself"), "{e}");
+    // Into a directory inside it, existing or not.
+    let e = c.err(Op::Start(spec(&[&src], &src.join("sub"))));
+    assert!(e.contains("into itself"), "{e}");
+    let e = c.err(Op::Start(spec(&[&src], &tmp.path().join("link/src/new/deeper"))));
+    assert!(e.contains("into itself"), "{e}");
+
+    // Nothing was queued and the source is intact.
+    assert!(c.list(true).is_empty());
+    assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"hello");
+    assert_eq!(fs::read(src.join("sub/b.txt")).unwrap(), b"world");
+
+    // A sibling destination is still accepted.
+    let id = c.start(spec(&[&src], &tmp.path().join("srccopy")));
+    c.wait_state(&id, JobState::Completed);
+}
+
+#[test]
 fn socket_is_private_and_single() {
     let tmp = TempDir::new().unwrap();
     let d = Daemon::spawn(tmp.path(), &[]);

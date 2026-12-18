@@ -133,7 +133,10 @@ impl Daemon {
             src.symlink_metadata()
                 .map_err(|e| format!("cannot read source {}: {e}", src.display()))?;
         }
-        job::xcp_config(&spec.options)?;
+        let config = job::xcp_config(&spec.options)?;
+        for src in &spec.sources {
+            libxcp::check_source_target(src, &spec.dest, &config).map_err(|e| e.to_string())?;
+        }
         let dev = device_of(&spec.dest);
 
         let mut st = self.lock();
