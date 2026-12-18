@@ -16,9 +16,11 @@
 
 //! A file-copy progress display plotting speed against progress, in
 //! the manner of the Windows file-copy dialog.
+//!
+//! The graph is a [`View`]: its state changes only through the event stream, and every sample
+//! is taken at an event's own time, so a replayed history draws the same graph as the live run.
 
 use std::io::{Stdout, stdout};
-use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -33,7 +35,7 @@ use ratatui::{Terminal, TerminalOptions, Viewport};
 
 use libxcp::errors::Result;
 
-use crate::progress::ProgressBar;
+use crate::progress::{Event, PROGRESS_INTERVAL, View};
 
 const FILL: Color = Color::Rgb(60, 190, 90);
 const ABOVE: Color = Color::Rgb(26, 54, 34);
@@ -49,7 +51,8 @@ const ACC: Color = Color::Rgb(110, 220, 130);
 const BUCKETS: usize = 512;
 
 const DRAW_INTERVAL: Duration = Duration::from_millis(60);
-const SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
+/// The daemon writes `progress` at this interval, so each one is sampled.
+const SAMPLE_INTERVAL: Duration = PROGRESS_INTERVAL;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum GraphStyle {
@@ -82,7 +85,8 @@ impl GraphStyle {
 }
 
 struct State {
-    started: Instant,
+    /// Time since the job started, of the latest event.
+    now: Duration,
     total_bytes: u64,
     total_files: u64,
     scan_done: bool,
@@ -91,7 +95,7 @@ struct State {
     current: Option<String>,
     recent: Vec<String>,
 
-    last_sample: Instant,
+    last_sample: Duration,
     last_copied: u64,
     last_bucket: usize,
     speed: f64,
@@ -99,15 +103,14 @@ struct State {
     hist: Vec<f32>,
 
     shown_eta: Option<f64>,
-    last_draw: Instant,
+    last_draw: Option<Instant>,
     finished: bool,
 }
 
 impl State {
     fn new() -> Self {
-        let now = Instant::now();
         State {
-            started: now,
+            now: Duration::ZERO,
             total_bytes: 0,
             total_files: 0,
             scan_done: false,
@@ -115,14 +118,14 @@ impl State {
             files_done: 0,
             current: None,
             recent: Vec::new(),
-            last_sample: now,
+            last_sample: Duration::ZERO,
             last_copied: 0,
             last_bucket: 0,
             speed: 0.0,
             peak: 0.0,
             hist: vec![0.0; BUCKETS],
             shown_eta: None,
-            last_draw: now - DRAW_INTERVAL,
+            last_draw: None,
             finished: false,
         }
     }
@@ -135,10 +138,55 @@ impl State {
         }
     }
 
+    /// Applies one event at `t`, the time since the job started.
+    fn apply(&mut self, t: Duration, ev: &Event) {
+        self.now = self.now.max(t);
+        match ev {
+            Event::Progress { bytes, total, files_done } => {
+                self.copied = *bytes;
+                if !self.scan_done {
+                    self.total_bytes = *total;
+                }
+                self.files_done = *files_done;
+                self.sample(self.now);
+            }
+            Event::ScanDone { files, bytes } => {
+                self.scan_done = true;
+                self.total_files = *files;
+                self.total_bytes = *bytes;
+            }
+            Event::FileStart { path, .. } => {
+                self.current = Some(path.display().to_string());
+            }
+            Event::FileEnd { path, .. } => {
+                self.files_done += 1;
+                self.recent.push(path.display().to_string());
+                if self.recent.len() > 32 {
+                    self.recent.remove(0);
+                }
+            }
+            Event::End => self.finish(),
+        }
+    }
+
+    /// Marks the job finished: all bytes copied, the speed the average over the whole job.
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.copied = self.total_bytes;
+        let elapsed = self.now.as_secs_f64();
+        if elapsed > 0.0 {
+            self.speed = self.total_bytes as f64 / elapsed;
+        }
+        self.shown_eta = Some(0.0);
+    }
+
     /// Fold the byte counter into a smoothed rate, and record it
     /// against the current progress position.
-    fn sample(&mut self, now: Instant) {
-        let dt = now.duration_since(self.last_sample).as_secs_f64();
+    fn sample(&mut self, now: Duration) {
+        let dt = now.saturating_sub(self.last_sample).as_secs_f64();
         if dt < SAMPLE_INTERVAL.as_secs_f64() {
             return;
         }
@@ -346,7 +394,7 @@ fn draw(buf: &mut Buffer, area: Rect, st: &mut State, style: GraphStyle) {
     let x0 = area.x;
 
     let done_line = if st.finished {
-        let secs = st.started.elapsed().as_secs_f64();
+        let secs = st.now.as_secs_f64();
         Some(format!(
             "Copied {} in {} files · {:.1}s · {} average",
             human_bytes(st.total_bytes as f64),
@@ -365,7 +413,7 @@ fn draw(buf: &mut Buffer, area: Rect, st: &mut State, style: GraphStyle) {
             st.total_files
         )
     } else {
-        format!("scanning, {} files so far", st.total_files)
+        format!("scanning, {} so far", human_bytes(st.total_bytes as f64))
     };
     let current = st.current.clone().unwrap_or_default();
 
@@ -511,97 +559,29 @@ impl GraphBar {
         })
     }
 
-    fn render(&self, force: bool) {
-        let Ok(mut st) = self.state.lock() else {
-            return;
-        };
+    fn render(&self, st: &mut State, force: bool) {
         let now = Instant::now();
-        st.sample(now);
-        if !force && now.duration_since(st.last_draw) < DRAW_INTERVAL {
+        if !force && st.last_draw.is_some_and(|d| now.duration_since(d) < DRAW_INTERVAL) {
             return;
         }
-        st.last_draw = now;
+        st.last_draw = Some(now);
         let style = self.style;
         if let Ok(mut term) = self.term.lock() {
             let _ = term.draw(|frame| {
                 let area = frame.area();
-                draw(frame.buffer_mut(), area, &mut st, style);
+                draw(frame.buffer_mut(), area, st, style);
             });
         }
     }
-}
 
-impl ProgressBar for GraphBar {
-    fn scan_done(&self, files: u64, bytes: u64) {
-        if let Ok(mut st) = self.state.lock() {
-            st.scan_done = true;
-            st.total_files = files;
-            st.total_bytes = bytes;
-        }
-        self.render(false);
-    }
-
-    fn file_start(&self, path: &Path, _size: u64) {
-        if let Ok(mut st) = self.state.lock() {
-            st.current = Some(path.display().to_string());
-        }
-        self.render(false);
-    }
-
-    fn file_end(&self, path: &Path, _size: u64, _elapsed: Duration) {
-        if let Ok(mut st) = self.state.lock() {
-            st.files_done += 1;
-            let name = path.display().to_string();
-            st.recent.push(name);
-            if st.recent.len() > 32 {
-                st.recent.remove(0);
-            }
-        }
-        self.render(false);
-    }
-
-    fn set_size(&self, size: u64) {
-        if let Ok(mut st) = self.state.lock() {
-            st.total_bytes = size;
-        }
-    }
-
-    fn inc_size(&self, size: u64) {
-        if let Ok(mut st) = self.state.lock() {
-            st.total_bytes += size;
-            st.total_files += 1;
-        }
-        self.render(false);
-    }
-
-    fn inc(&self, size: u64) {
-        if let Ok(mut st) = self.state.lock() {
-            st.copied += size;
-        }
-        self.render(false);
-    }
-
-    fn end(&self) {
-        let Ok(mut st) = self.state.lock() else {
-            return;
-        };
-        if st.finished {
-            return;
-        }
-        st.finished = true;
-        st.copied = st.total_bytes;
-        let elapsed = st.started.elapsed().as_secs_f64();
-        if elapsed > 0.0 {
-            st.speed = st.total_bytes as f64 / elapsed;
-        }
-        st.shown_eta = Some(0.0);
-
+    /// Leaves the final frame on screen and gives the terminal back.
+    fn finish(&self, st: &mut State) {
         let style = self.style;
         let summary = format!(
             "Copied {} in {} files, {:.1}s, {} average",
             human_bytes(st.total_bytes as f64),
             st.total_files,
-            elapsed,
+            st.now.as_secs_f64(),
             human_rate(st.speed)
         );
 
@@ -616,11 +596,167 @@ impl ProgressBar for GraphBar {
                 // twice.
                 let _ = term.insert_before(style.height(), |buf| {
                     let area = buf.area;
-                    draw(buf, area, &mut st, style);
+                    draw(buf, area, st, style);
                 });
                 let _ = term.clear();
                 let _ = term.show_cursor();
             }
+        }
+    }
+}
+
+impl View for GraphBar {
+    fn apply(&self, t: Duration, ev: &Event) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        let was_finished = st.finished;
+        st.apply(t, ev);
+        if st.finished {
+            if !was_finished {
+                self.finish(&mut st);
+            }
+        } else {
+            self.render(&mut st, false);
+        }
+    }
+
+    /// Applies a whole history before drawing, so the graph appears complete at once.
+    fn replay(&self, events: &mut dyn Iterator<Item = (Duration, Event)>) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        for (t, ev) in events {
+            st.apply(t, &ev);
+        }
+        if st.finished {
+            self.finish(&mut st);
+        } else {
+            self.render(&mut st, true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A copy of 100 MB at 10 MB per 50 ms with a slow stretch in the middle, as `progress`
+    /// events every 50 ms after a scan.
+    fn stream() -> Vec<(Duration, Event)> {
+        let total = 100 << 20;
+        let mut evs = vec![(ms(5), Event::ScanDone { files: 2, bytes: total })];
+        evs.push((ms(6), Event::FileStart { path: "/a/one".into(), size: total / 2 }));
+        let mut bytes = 0;
+        let mut t = 0;
+        while bytes < total {
+            t += 50;
+            let step = if (40 << 20..60 << 20).contains(&bytes) { 1 << 20 } else { 10 << 20 };
+            bytes = (bytes + step).min(total);
+            // As the daemon writes them: `file_end` when it happens, the next `progress`
+            // counting it.
+            if bytes == total / 2 {
+                evs.push((ms(t), Event::FileEnd { path: "/a/one".into(), size: total / 2, elapsed: ms(t) }));
+                evs.push((ms(t), Event::FileStart { path: "/a/two".into(), size: total / 2 }));
+            }
+            if bytes == total {
+                evs.push((ms(t), Event::FileEnd { path: "/a/two".into(), size: total / 2, elapsed: ms(t) }));
+            }
+            let files_done = u64::from(bytes >= total / 2) + u64::from(bytes >= total);
+            evs.push((ms(t), Event::Progress { bytes, total, files_done }));
+        }
+        evs.push((ms(t + 10), Event::End));
+        evs
+    }
+
+    fn run(evs: &[(Duration, Event)]) -> State {
+        let mut st = State::new();
+        for (t, ev) in evs {
+            st.apply(*t, ev);
+        }
+        st
+    }
+
+    #[test]
+    fn samples_at_event_time() {
+        let st = run(&stream()[..3]);
+        // First progress at 50 ms: 10 MB in 50 ms.
+        assert_eq!(st.copied, 10 << 20);
+        assert!((st.speed - 200.0 * 1048576.0).abs() < 1.0, "{}", st.speed);
+        assert!(st.hist.iter().any(|v| *v > 0.0));
+    }
+
+    #[test]
+    fn replay_in_parts_draws_the_same_graph_as_live() {
+        let evs = stream();
+        let whole = run(&evs);
+        // Attach part way: history first, then live events, into one state.
+        let mut split = State::new();
+        let (history, live) = evs.split_at(evs.len() / 3);
+        for (t, ev) in history.iter().chain(live) {
+            split.apply(*t, ev);
+        }
+        assert_eq!(whole.hist, split.hist);
+        assert_eq!(whole.peak, split.peak);
+        // The slow stretch shows as a dip in the middle of the graph.
+        let mid = whole.hist[BUCKETS / 2];
+        assert!(mid > 0.0 && (mid as f64) < whole.peak / 2.0, "{mid} vs {}", whole.peak);
+    }
+
+    #[test]
+    fn graph_does_not_depend_on_wall_time() {
+        let evs = stream();
+        let a = run(&evs);
+        std::thread::sleep(ms(60));
+        let b = run(&evs);
+        assert_eq!(a.hist, b.hist);
+        assert_eq!(a.now, b.now);
+    }
+
+    #[test]
+    fn joining_mid_stream_needs_no_earlier_progress() {
+        let evs = stream();
+        let last_progress = evs.iter().rposition(|(_, e)| matches!(e, Event::Progress { .. })).unwrap();
+        let st = run(&evs[last_progress..last_progress + 1]);
+        assert_eq!(st.copied, 100 << 20);
+        assert_eq!(st.files_done, 2);
+        assert_eq!(st.progress(), 1.0);
+    }
+
+    #[test]
+    fn end_reports_the_average_over_the_job_time() {
+        let evs = stream();
+        let st = run(&evs);
+        assert!(st.finished);
+        assert_eq!(st.files_done, 2);
+        assert_eq!(st.recent, vec!["/a/one".to_string(), "/a/two".to_string()]);
+        let secs = evs.last().unwrap().0.as_secs_f64();
+        assert!((st.speed - (100u64 << 20) as f64 / secs).abs() < 1.0);
+        assert_eq!(st.shown_eta, Some(0.0));
+    }
+
+    #[test]
+    fn totals_follow_progress_until_the_scan_is_done() {
+        let mut st = State::new();
+        st.apply(ms(50), &Event::Progress { bytes: 1, total: 10, files_done: 0 });
+        assert_eq!(st.total_bytes, 10);
+        st.apply(ms(60), &Event::ScanDone { files: 3, bytes: 30 });
+        st.apply(ms(100), &Event::Progress { bytes: 2, total: 20, files_done: 0 });
+        assert_eq!(st.total_bytes, 30);
+        assert_eq!(st.total_files, 3);
+    }
+
+    #[test]
+    fn draws_a_replayed_state_in_every_style() {
+        let mut st = run(&stream());
+        for style in [GraphStyle::A, GraphStyle::B, GraphStyle::C, GraphStyle::D, GraphStyle::Full] {
+            let area = Rect::new(0, 0, 80, 24);
+            let mut buf = Buffer::empty(area);
+            draw(&mut buf, area, &mut st, style);
         }
     }
 }
