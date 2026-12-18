@@ -382,72 +382,70 @@ fn dispatch_worker(
         .queue_len(128)
         .build();
     let failure = new_failure(&config);
-    for op in file_q {
-        if let Err(e) = control.check() {
-            // Let the queued blocks see the cancel and remove their
-            // partial files before returning.
-            copy_pool.join();
-            return Err(e);
-        }
-        // A failed block fails the copy, as in parfile: copy nothing
-        // more. Keep draining the queue so the walker ends cleanly and
-        // the block's error is the one reported.
-        if has_failure(&failure) {
-            continue;
-        }
-        match op {
-            Operation::Copy(from, to) => {
-                info!("Dispatch[{:?}]: Copy {:?} -> {:?}", thread::current().id(), from, to);
-                let size = from.metadata().map(|m| m.len()).unwrap_or(0);
-                stats.send(StatusUpdate::FileStart { path: from.clone(), size })?;
-                let r = queue_file_blocks(&from, &to, size, &copy_pool, stats, &config, &control, &failure);
-                if let Err(e) = r {
-                    if !failure.files.keep_going() {
-                        stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
-                        error!("Dispatcher: Error copying {from:?} -> {to:?}.");
-                        return Err(e)
-                    }
-                    if let Err(e) = failure.files.go_on(&from, e, stats) {
-                        copy_pool.join();
-                        return Err(e);
-                    }
-                }
+    // Every way out of the loop joins the pool first: blocking_threadpool
+    // does not join on drop, so queued blocks would keep writing after
+    // copy() returned.
+    let dispatched = (|| -> Result<()> {
+        for op in file_q {
+            // The queued blocks see the cancel and remove their partial
+            // files before the pool is joined below.
+            control.check()?;
+            // A failed block fails the copy, as in parfile: copy nothing
+            // more. Keep draining the queue so the walker ends cleanly and
+            // the block's error is the one reported.
+            if has_failure(&failure) {
+                continue;
             }
-
-            // Inline the following operations as the should be near-instant.
-            Operation::Link(from, to) => {
-                info!("Dispatch[{:?}]: Symlink {:?} -> {:?}", thread::current().id(), from, to);
-                if let Err(e) = replace_link_target(&to, &config) {
-                    failure.files.go_on(&from, e, stats)?;
-                    continue;
-                }
-                let r = symlink(&from, &to);
-                if let Err(e) = r {
-                    if failure.files.keep_going() {
-                        if let Err(e) = failure.files.go_on(&from, e.into(), stats) {
-                            copy_pool.join();
-                            return Err(e);
+            match op {
+                Operation::Copy(from, to) => {
+                    info!("Dispatch[{:?}]: Copy {:?} -> {:?}", thread::current().id(), from, to);
+                    let size = from.metadata().map(|m| m.len()).unwrap_or(0);
+                    stats.send(StatusUpdate::FileStart { path: from.clone(), size })?;
+                    let r = queue_file_blocks(&from, &to, size, &copy_pool, stats, &config, &control, &failure);
+                    if let Err(e) = r {
+                        if !failure.files.keep_going() {
+                            stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
+                            error!("Dispatcher: Error copying {from:?} -> {to:?}.");
+                            return Err(e)
                         }
+                        failure.files.go_on(&from, e, stats)?;
+                    }
+                }
+
+                // Inline the following operations as the should be near-instant.
+                Operation::Link(from, to) => {
+                    info!("Dispatch[{:?}]: Symlink {:?} -> {:?}", thread::current().id(), from, to);
+                    if let Err(e) = replace_link_target(&to, &config) {
+                        failure.files.go_on(&from, e, stats)?;
                         continue;
                     }
-                    stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
-                    error!("Error symlinking: {from:?} -> {to:?}; aborting.");
-                    return Err(e.into())
+                    let r = symlink(&from, &to);
+                    if let Err(e) = r {
+                        if failure.files.keep_going() {
+                            failure.files.go_on(&from, e.into(), stats)?;
+                            continue;
+                        }
+                        stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
+                        error!("Error symlinking: {from:?} -> {to:?}; aborting.");
+                        return Err(e.into())
+                    }
                 }
-            }
 
-            Operation::Special(from, to) => {
-                info!("Dispatch[{:?}]: Special file {:?} -> {:?}", thread::current().id(), from, to);
-                if let Err(e) = copy_special(&from, &to, &config) {
-                    failure.files.go_on(&from, e, stats)?;
+                Operation::Special(from, to) => {
+                    info!("Dispatch[{:?}]: Special file {:?} -> {:?}", thread::current().id(), from, to);
+                    if let Err(e) = copy_special(&from, &to, &config) {
+                        failure.files.go_on(&from, e, stats)?;
+                    }
                 }
             }
         }
-    }
+        Ok(())
+    })();
     info!("Queuing complete");
 
     copy_pool.join();
     info!("Pool complete");
+    dispatched?;
 
     // A cancel after the last file was queued skips its remaining
     // blocks; report it.

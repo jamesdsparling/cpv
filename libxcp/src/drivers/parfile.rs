@@ -85,9 +85,17 @@ impl CopyDriver for Driver {
         }
 
         let mut cancelled = false;
-        collect_join(walk_worker.join(), "Error walking copy tree", &control, &mut cancelled)?;
+        // Join every thread before returning, so no worker is still
+        // writing after copy() returns; report the first error.
+        let mut first_err = collect_join(walk_worker.join(), "Error walking copy tree", &control, &mut cancelled).err();
         for handle in joins {
-            collect_join(handle.join(), "Error during copy operation", &control, &mut cancelled)?;
+            let r = collect_join(handle.join(), "Error during copy operation", &control, &mut cancelled);
+            if let Err(e) = r {
+                first_err.get_or_insert(e);
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
         }
 
         if cancelled {
@@ -235,6 +243,55 @@ mod tests {
         assert!(crate::drivers::is_disk_full(err.chain()), "not the ENOSPC error: {err}");
         assert_eq!(*updates.starts.lock().unwrap(), 1, "copy went on after a full disk");
         assert_eq!(*updates.errors.lock().unwrap(), 1);
+    }
+
+    /// Fails the `Copied` of the thread copying `small` with ENOSPC;
+    /// the thread copying `big` sleeps first and then marks itself done.
+    #[derive(Default)]
+    struct OneFullOneSlow {
+        failing: Mutex<Option<thread::ThreadId>>,
+        slow_done: std::sync::atomic::AtomicBool,
+    }
+
+    impl StatusUpdater for OneFullOneSlow {
+        fn send(&self, update: StatusUpdate) -> Result<()> {
+            let me = thread::current().id();
+            match update {
+                StatusUpdate::FileStart { path, .. } if path.ends_with("small") => {
+                    *self.failing.lock().unwrap() = Some(me);
+                }
+                StatusUpdate::FileStart { path, .. } if path.ends_with("big") => {
+                    thread::sleep(std::time::Duration::from_millis(300));
+                    self.slow_done.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                StatusUpdate::Copied(_) if *self.failing.lock().unwrap() == Some(me) => {
+                    return Err(std::io::Error::from_raw_os_error(28).into());
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    // When one worker fails, copy() still joins the others before it
+    // returns, so none of them is working after it.
+    #[test]
+    fn failed_worker_joins_the_others() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("small"), b"data").unwrap();
+        fs::write(src.join("big"), b"data").unwrap();
+        let dest = dir.path().join("dest");
+
+        let config = Arc::new(Config { workers: 2, ..Config::default() });
+        let updates = Arc::new(OneFullOneSlow::default());
+        let r = Driver::new(config).unwrap().copy(vec![src], &dest, updates.clone());
+
+        let err = r.unwrap_err();
+        assert!(crate::drivers::is_disk_full(err.chain()), "not the ENOSPC error: {err}");
+        assert!(updates.slow_done.load(std::sync::atomic::Ordering::SeqCst),
+                "copy() returned while a worker was still running");
     }
 
     #[test]
