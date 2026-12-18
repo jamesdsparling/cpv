@@ -4,11 +4,33 @@
 #   home-manager.users.james.imports = [ inputs.cpv.homeManagerModules.default ];
 #   home-manager.users.james.services.cpvd.enable = true;
 #
-# Copies survive logout only with linger on (users.users.<name>.linger = true, a system setting).
+# The units are the package's copies of contrib/systemd/cpvd.{socket,service} (one source); extraArgs go into a
+# drop-in that replaces ExecStart. Copies survive logout only with linger on (users.users.<name>.linger = true, a
+# system setting).
 { cpvdPackage }:
 { config, lib, ... }:
 let
   cfg = config.services.cpvd;
+  units = "${cfg.package}/lib/systemd/user";
+  # One argument of a systemd command line: double-quoted, with backslash, quote, specifier and variable escapes.
+  quote =
+    arg:
+    ''"${
+      lib.replaceStrings
+        [
+          "\\"
+          "\""
+          "%"
+          "$"
+        ]
+        [
+          "\\\\"
+          "\\\""
+          "%%"
+          "$$"
+        ]
+        arg
+    }"'';
 in
 {
   options.services.cpvd = {
@@ -32,27 +54,18 @@ in
   config = lib.mkIf cfg.enable {
     home.packages = [ cfg.package ];
 
-    systemd.user.sockets.cpvd = {
-      Unit.Description = "cpv copy daemon socket";
-      Socket = {
-        ListenStream = "%t/cpv/cpvd.sock";
-        SocketMode = "0600";
-        DirectoryMode = "0700";
-      };
-      Install.WantedBy = [ "sockets.target" ];
-    };
-
-    systemd.user.services.cpvd = {
-      Unit = {
-        Description = "cpv copy daemon";
-        Requires = [ "cpvd.socket" ];
-        After = [ "cpvd.socket" ];
-      };
-      Service = {
-        Type = "simple";
-        ExecStart = lib.escapeShellArgs ([ "${cfg.package}/bin/cpvd" ] ++ cfg.extraArgs);
-        Restart = "on-failure";
-      };
+    # The same files and wants link Home Manager's systemd.user.* options would write.
+    xdg.configFile = {
+      "systemd/user/cpvd.socket".source = "${units}/cpvd.socket";
+      "systemd/user/cpvd.service".source = "${units}/cpvd.service";
+      "systemd/user/sockets.target.wants/cpvd.socket".source = "${units}/cpvd.socket";
+    }
+    // lib.optionalAttrs (cfg.extraArgs != [ ]) {
+      "systemd/user/cpvd.service.d/extra-args.conf".text = ''
+        [Service]
+        ExecStart=
+        ExecStart=${lib.concatMapStringsSep " " quote ([ "${cfg.package}/bin/cpvd" ] ++ cfg.extraArgs)}
+      '';
     };
   };
 }

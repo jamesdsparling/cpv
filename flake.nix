@@ -76,17 +76,15 @@
               touch $out
             '';
 
-        # Evaluates the Home Manager module against stub options (home-manager is not an input).
+        # Evaluates the Home Manager module against stub options (home-manager is not an input), writes the files it
+        # installs into a unit directory and verifies it (two ExecStart= lines fail verify, so the drop-in must reset it).
         cpvd-hm-module =
           let
+            cpvd = self.packages.${system}.cpvd;
             stub = { lib, ... }: {
               options.home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; };
-              options.systemd.user.sockets = lib.mkOption {
-                type = lib.types.attrs;
-                default = { };
-              };
-              options.systemd.user.services = lib.mkOption {
-                type = lib.types.attrs;
+              options.xdg.configFile = lib.mkOption {
+                type = lib.types.attrsOf lib.types.attrs;
                 default = { };
               };
             };
@@ -104,12 +102,30 @@
               ];
             };
             cfg = eval.config;
-            execStart = cfg.systemd.user.services.cpvd.Service.ExecStart;
+            files = cfg.xdg.configFile;
+            install = name: file:
+              if file ? source then
+                "mkdir -p \"$(dirname \"$out/${name}\")\"; ln -s ${file.source} \"$out/${name}\""
+              else
+                "install -Dm644 ${pkgs.writeText "cpvd-hm-file" file.text} \"$out/${name}\"";
+            tree = pkgs.runCommand "cpvd-hm-files" { } (
+              nixpkgs.lib.concatStringsSep "\n" (nixpkgs.lib.mapAttrsToList install files)
+            );
           in
-          assert cfg.home.packages == [ self.packages.${system}.cpvd ];
-          assert cfg.systemd.user.sockets.cpvd.Socket.ListenStream == "%t/cpv/cpvd.sock";
-          assert execStart == "${self.packages.${system}.cpvd}/bin/cpvd --max-age-days 7";
-          pkgs.runCommand "cpvd-hm-module-check" { } "touch $out";
+          assert cfg.home.packages == [ cpvd ];
+          assert files."systemd/user/cpvd.socket".source == "${cpvd}/lib/systemd/user/cpvd.socket";
+          assert files."systemd/user/cpvd.service".source == "${cpvd}/lib/systemd/user/cpvd.service";
+          assert files."systemd/user/sockets.target.wants/cpvd.socket".source == "${cpvd}/lib/systemd/user/cpvd.socket";
+          pkgs.runCommand "cpvd-hm-module-check" { nativeBuildInputs = [ pkgs.systemd ]; } ''
+            units=${tree}/systemd/user
+            export XDG_RUNTIME_DIR=$TMPDIR/run; mkdir -p $XDG_RUNTIME_DIR
+            export SYSTEMD_UNIT_PATH=$units:${pkgs.systemd}/example/systemd/user
+            systemd-analyze verify --user --man=no $units/cpvd.socket $units/cpvd.service
+            conf=$units/cpvd.service.d/extra-args.conf
+            grep -qx 'ExecStart=' $conf
+            grep -qxF 'ExecStart="${cpvd}/bin/cpvd" "--max-age-days" "7"' $conf
+            touch $out
+          '';
       };
     };
 }
