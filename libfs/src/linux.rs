@@ -24,7 +24,7 @@ use rustix::fs::{renameat_with, RenameFlags, CWD};
 use rustix::{fs::{copy_file_range, seek, mknodat, FileType, Mode, RawMode, SeekFrom}, io::Errno};
 
 use crate::Extent;
-use crate::errors::Result;
+use crate::errors::{Error, Result};
 use crate::common::{copy_bytes_uspace, copy_range_uspace};
 
 // Wrapper for copy_file_range(2) that checks for non-fatal errors due
@@ -51,24 +51,49 @@ fn try_copy_file_range(
     }
 }
 
+/// Message for a source that ends before the length the copy expects,
+/// i.e. it was truncated or rewritten while being copied.
+const SOURCE_SHRANK: &str = "Source file ended prematurely (changed during copy).";
+
 /// File copy operation that defers file offset tracking to the
 /// underlying call.  On Linux this attempts to use
 /// [copy_file_range](https://man7.org/linux/man-pages/man2/copy_file_range.2.html)
 /// and falls back to user-space if that is not available.
+///
+/// May copy fewer than `bytes`; callers loop. End of file before any
+/// byte is copied is an error, so a source that shrinks during the copy
+/// cannot make a caller loop forever.
 pub fn copy_file_bytes(infd: &File, outfd: &File, bytes: u64) -> Result<usize> {
-    try_copy_file_range(infd, None, outfd, None, bytes)
-        .unwrap_or_else(|| copy_bytes_uspace(infd, outfd, bytes as usize))
+    match try_copy_file_range(infd, None, outfd, None, bytes) {
+        Some(Ok(0)) if bytes > 0 => Err(Error::InvalidSource(SOURCE_SHRANK)),
+        Some(r) => r,
+        None => copy_bytes_uspace(infd, outfd, bytes as usize),
+    }
 }
 
 /// File copy operation that that copies a block at offset`off`.  On
 /// Linux this attempts to use
 /// [copy_file_range](https://man7.org/linux/man-pages/man2/copy_file_range.2.html)
 /// and falls back to user-space if that is not available.
+///
+/// Copies all `bytes`, retrying short returns; end of file before then
+/// is an error (the source shrank during the copy).
 pub fn copy_file_offset(infd: &File, outfd: &File, bytes: u64, off: i64) -> Result<usize> {
-    let mut off_in = off as u64;
-    let mut off_out = off as u64;
-    try_copy_file_range(infd, Some(&mut off_in), outfd, Some(&mut off_out), bytes)
-        .unwrap_or_else(|| copy_range_uspace(infd, outfd, bytes as usize, off as usize))
+    let mut done: u64 = 0;
+    while done < bytes {
+        let mut off_in = off as u64 + done;
+        let mut off_out = off_in;
+        match try_copy_file_range(infd, Some(&mut off_in), outfd, Some(&mut off_out), bytes - done) {
+            Some(Ok(0)) => return Err(Error::InvalidSource(SOURCE_SHRANK)),
+            Some(Ok(n)) => done += n as u64,
+            Some(Err(e)) => return Err(e),
+            None => {
+                let rest = bytes - done;
+                done += copy_range_uspace(infd, outfd, rest as usize, (off as u64 + done) as usize)? as u64;
+            }
+        }
+    }
+    Ok(done as usize)
 }
 
 /// Guestimate if file is sparse; if it has less blocks that would be
@@ -855,6 +880,53 @@ mod tests {
         assert!(!rename_noreplace(&b, &c)?);
         assert_eq!(read(&b)?, b"a");
         assert_eq!(read(&c)?, b"c");
+        Ok(())
+    }
+
+    // A 4 MiB source truncated to 1 MiB after the copy measured its
+    // length: both copy calls must fail instead of returning 0 (which
+    // made the parfile loop spin) or a short count (which left zeros
+    // in a parblock block).
+    fn shrunk_source(dir: &TempDir) -> Result<(File, File)> {
+        let from = dir.path().join("src.bin");
+        let to = dir.path().join("dst.bin");
+        std::fs::write(&from, vec![0xa5u8; 4 * 1024 * 1024])?;
+        let infd = File::open(&from)?;
+        let outfd = File::create(&to)?;
+        OpenOptions::new().write(true).open(&from)?.set_len(1024 * 1024)?;
+        Ok((infd, outfd))
+    }
+
+    #[test]
+    fn test_copy_file_bytes_shrunk_source() -> Result<()> {
+        let dir = tempdir()?;
+        let (infd, outfd) = shrunk_source(&dir)?;
+        let mut copied = 0u64;
+        let err = loop {
+            match copy_file_bytes(&infd, &outfd, 4 * 1024 * 1024 - copied) {
+                Ok(n) => {
+                    copied += n as u64;
+                    assert!(copied <= 1024 * 1024);
+                }
+                Err(e) => break e,
+            }
+        };
+        assert!(matches!(err, Error::InvalidSource(_)), "{err:?}");
+        assert_eq!(copied, 1024 * 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn test_copy_file_offset_shrunk_source() -> Result<()> {
+        let dir = tempdir()?;
+        let (infd, outfd) = shrunk_source(&dir)?;
+        // A block straddling the new end, and one wholly past it.
+        let err = copy_file_offset(&infd, &outfd, 1024 * 1024, 512 * 1024).unwrap_err();
+        assert!(matches!(err, Error::InvalidSource(_)), "{err:?}");
+        let err = copy_file_offset(&infd, &outfd, 1024 * 1024, 2 * 1024 * 1024).unwrap_err();
+        assert!(matches!(err, Error::InvalidSource(_)), "{err:?}");
+        // A block within the remaining data still copies whole.
+        assert_eq!(copy_file_offset(&infd, &outfd, 512 * 1024, 0)?, 512 * 1024);
         Ok(())
     }
 }
