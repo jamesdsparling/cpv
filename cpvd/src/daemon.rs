@@ -165,13 +165,14 @@ impl Daemon {
         Ok(id)
     }
 
-    /// `list`: jobs that have not ended, or all of them.
+    /// `list`: jobs that have not ended or were interrupted (they wait for a resume or a
+    /// cancel), or all of them.
     pub fn list(&self, all: bool) -> Vec<JobSummary> {
         let st = self.lock();
         st.jobs
             .values()
             .map(|j| j.summary())
-            .filter(|s| all || !s.state.is_ended())
+            .filter(|s| all || !s.state.is_ended() || s.state == JobState::Interrupted)
             .collect()
     }
 
@@ -252,7 +253,12 @@ impl Daemon {
             changed = true;
             st.busy.insert(job.dev, job.id.clone());
             let (me, id, dev) = (Arc::clone(self), job.id.clone(), job.dev);
-            job::run(job, self.cfg.start_paused, move || me.job_ended(&id, dev));
+            let job_id = job.id.clone();
+            if let Err(e) = job::run(job, self.cfg.start_paused, move || me.job_ended(&id, dev)) {
+                // The job has been recorded as failed; free its device for the next one.
+                error!("Job {job_id}: cannot start: {e}");
+                st.busy.remove(&dev);
+            }
         }
         if changed {
             self.save_queue(st);

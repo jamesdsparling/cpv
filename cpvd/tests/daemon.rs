@@ -413,7 +413,8 @@ fn crash_interrupts_running_jobs_and_keeps_the_queue() {
     assert_eq!(c.summary(&a).state, JobState::Interrupted);
     c.wait_state(&b, JobState::Completed);
     assert_eq!(fs::read(dest.join("b/a.txt")).unwrap(), b"hello");
-    assert!(c.list(false).is_empty(), "interrupted jobs are listed only with all");
+    let listed: Vec<JobId> = c.list(false).into_iter().map(|s| s.id).collect();
+    assert_eq!(listed, std::slice::from_ref(&a), "interrupted jobs are listed by default; ended ones are not");
 
     // A's history says how far it got and stays uncompressed for a resume.
     let events = c.subscribe(&a, 0);

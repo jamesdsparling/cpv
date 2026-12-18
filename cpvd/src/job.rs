@@ -410,27 +410,47 @@ impl StatusUpdater for Forward {
 
 /// Runs the job on its own threads: the copy, and the recorder that turns libxcp's updates
 /// into events. `on_end` is called once the job has ended (its final state recorded).
-pub fn run(job: Arc<Job>, start_paused: bool, on_end: impl FnOnce() + Send + 'static) {
-    let name = format!("job-{}", job.id);
-    let spawned = thread::Builder::new().name(name).spawn(move || {
-        let state = run_job(&job, start_paused);
-        info!("Job {} ended {}", job.id, state_name(state));
-        job.finish(state);
-        on_end();
-    });
-    if let Err(e) = spawned {
-        error!("Cannot start a job thread: {e}");
-    }
-}
-
-fn run_job(job: &Arc<Job>, start_paused: bool) -> JobState {
-    let spec = job.spec();
+///
+/// The job is `running` (or `paused`) with its control set before this returns, so a cancel
+/// that comes before the thread gets going stops it rather than finding the job still queued.
+/// If the thread cannot be started the job is recorded as failed (`on_end` is not called)
+/// and the error is returned.
+pub fn run(
+    job: Arc<Job>,
+    start_paused: bool,
+    on_end: impl FnOnce() + Send + 'static,
+) -> io::Result<()> {
     let control = JobControl::new();
     if start_paused {
         control.pause();
     }
     job.begin_run(control.clone(), start_paused);
+    let name = format!("job-{}", job.id);
+    let thread_job = job.clone();
+    let spawned = thread::Builder::new().name(name).spawn(move || {
+        let job = thread_job;
+        let state = run_job(&job, control);
+        info!("Job {} ended {}", job.id, state_name(state));
+        job.finish(state);
+        on_end();
+    });
+    if let Err(e) = spawned {
+        job.record(EventKind::Error { path: None, msg: format!("cannot start the job's thread: {e}") });
+        job.finish(JobState::Failed);
+        return Err(e);
+    }
+    Ok(())
+}
+
+// The job goes from `queued` straight to `running`: libxcp scans the tree while it copies
+// (`ScanDone` arrives during the copy), so there is no separate scan phase to report as
+// `scanning`. The state stays in the protocol for a driver that scans first.
+fn run_job(job: &Arc<Job>, control: JobControl) -> JobState {
+    let spec = job.spec();
     info!("Job {} started: {:?} -> {:?}", job.id, spec.sources, spec.dest);
+    if control.is_cancelled() {
+        return JobState::Cancelled;
+    }
 
     let driver = xcp_config(&spec.options)
         .map(Arc::new)
@@ -605,6 +625,29 @@ mod tests {
             options: Default::default(),
             origin: None,
         }
+    }
+
+    /// A cancel that arrives before the job's thread has started stops the job: nothing is
+    /// copied and it ends cancelled.
+    #[test]
+    fn cancel_right_after_run_copies_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path().join("state")).unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello").unwrap();
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let spec = JobSpec { sources: vec![src], dest: dest.clone(), ..test_spec() };
+        let job = Job::create(&store, JobId::new(20261208, 1), spec, 0).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        run(job.clone(), false, move || tx.send(()).unwrap()).unwrap();
+        // No gap in which the job is still queued without a control to cancel.
+        job.cancel_run().unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(job.state(), JobState::Cancelled);
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
     }
 
     #[test]
