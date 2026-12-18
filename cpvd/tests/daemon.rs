@@ -132,12 +132,15 @@ impl Client {
 
     /// Subscribes and reads events until the job's stream reaches an ended state.
     fn subscribe(&mut self, id: &JobId, from_seq: u64) -> Vec<Event> {
+        // `interrupted` ends the stream only if the job was not resumed since.
+        let interrupted = self.summary(id).state == JobState::Interrupted;
         self.ok(Op::Subscribe { job: id.clone(), from_seq });
         let mut events = Vec::new();
         loop {
             match self.read() {
                 Incoming::Event(ev) => {
-                    let end = matches!(ev.kind, EventKind::State { state } if state.is_ended());
+                    let end = matches!(ev.kind, EventKind::State { state }
+                        if state.is_ended() && (interrupted || state != JobState::Interrupted));
                     events.push(ev);
                     if end {
                         return events;
@@ -431,6 +434,11 @@ fn resume_of_an_interrupted_job_requeues_it_skipping_identical_files() {
     let tmp = TempDir::new().unwrap();
     let src = source_tree(tmp.path(), "src");
     let dest = tmp.path().join("dest");
+    // A file the interrupted run had finished: same size and mtime as its source.
+    fs::create_dir_all(dest.join("src")).unwrap();
+    fs::copy(src.join("a.txt"), dest.join("src/a.txt")).unwrap();
+    let mtime = fs::metadata(src.join("a.txt")).unwrap().modified().unwrap();
+    fs::File::options().write(true).open(dest.join("src/a.txt")).unwrap().set_modified(mtime).unwrap();
     let d = Daemon::spawn(tmp.path(), &["--start-paused"]);
     let mut c = d.client();
     let a = c.start(spec(&[&src], &dest));
@@ -463,6 +471,15 @@ fn resume_of_an_interrupted_job_requeues_it_skipping_identical_files() {
         assert_eq!(ev.seq, i as u64);
     }
     assert!(events.windows(2).all(|w| w[0].t <= w[1].t));
+    let skipped: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Skipped { path, reason } => Some((path.clone(), reason.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].0.ends_with("a.txt") && skipped[0].1 == "identical", "{skipped:?}");
     assert!(job_dir(tmp.path(), &a).join("events.jsonl.gz").exists());
 }
 
@@ -505,4 +522,47 @@ fn jobs_to_different_devices_run_at_once() {
         c.ok(Op::Cancel { job: id.clone() });
         assert_eq!(c.wait_ended(id).state, JobState::Cancelled);
     }
+}
+
+#[test]
+fn skip_policies_keep_existing_files_and_record_skipped() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+    let first = c.start(spec(&[&src], &dest));
+    c.wait_state(&first, JobState::Completed);
+    fs::write(dest.join("src/a.txt"), b"keep!").unwrap();
+
+    let skipped = |c: &mut Client, conflict| {
+        let mut s = spec(&[&src], &dest);
+        s.options.conflict = conflict;
+        let id = c.start(s);
+        c.wait_state(&id, JobState::Completed);
+        let mut v: Vec<(PathBuf, String)> = c
+            .subscribe(&id, 0)
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::Skipped { path, reason } => Some((path, reason)),
+                _ => None,
+            })
+            .collect();
+        v.sort();
+        v
+    };
+
+    // skip: every existing file is left alone, changed or not.
+    let v = skipped(&mut c, Conflict::Skip);
+    assert_eq!(v.len(), 3, "{v:?}");
+    assert!(v.iter().all(|(_, r)| r == "exists"), "{v:?}");
+    assert_eq!(fs::read(dest.join("src/a.txt")).unwrap(), b"keep!");
+
+    // skip-identical: the changed file is copied again (same size, newer mtime).
+    let v = skipped(&mut c, Conflict::SkipIdentical);
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(v.iter().all(|(_, r)| r == "identical"), "{v:?}");
+    assert!(v.iter().all(|(p, _)| !p.ends_with("a.txt")), "{v:?}");
+    assert_eq!(fs::read(dest.join("src/a.txt")).unwrap(), b"hello");
 }
