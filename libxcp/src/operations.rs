@@ -402,6 +402,8 @@ fn create_dest(to: &Path) -> Result<File> {
 /// link is replaced rather than failing with EEXIST. [Conflict::Abort]
 /// leaves it (the walker has already refused an existing target).
 pub(crate) fn replace_link_target(to: &Path, config: &Config) -> Result<()> {
+    // config.conflict, not conflict_for: symlinks never get a file_start, so they are never
+    // in resume_paths.
     match config.conflict {
         Conflict::Backup => backup_existing(to, config.conflict, config),
         Conflict::Abort => Ok(()),

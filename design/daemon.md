@@ -163,7 +163,8 @@ running/paused at daemon stop or crash -> interrupted
   and mtime) is not a conflict on resume either, as the interrupted run may have made it; so a resumed
   `abort` job does not stop at its own directories. Small gap: with `backup`, `file_start` comes just
   before the existing file is moved aside, so a crash between the two leaves that file to be
-  overwritten on resume.
+  overwritten on resume. Special files (FIFOs) get no `file_start` either, so a resumed `abort` job
+  can stop at one the interrupted run made.
 - **Cancel** stops the workers at the next block and removes the partially written current file(s);
   files already finished stay. For a move, sources are deleted only after the whole copy succeeded
   (below), so a cancelled move never loses data.
