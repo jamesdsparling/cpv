@@ -180,3 +180,43 @@ fn missing_history_is_not_found() {
     let err = HistoryReader::open(dir.path()).err().unwrap();
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 }
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_paths_round_trip_as_bytes_and_keep_the_history_whole() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    let latin1 = PathBuf::from(OsStr::from_bytes(b"/src/caf\xe9.flac"));
+    let evs = vec![
+        Event::new(0, 0, EventKind::ScanDone { files: 1, bytes: 1 }),
+        Event::new(1, 1, EventKind::FileStart { path: latin1.clone(), size: 1 }),
+        Event::new(2, 2, EventKind::FileEnd { path: latin1.clone(), size: 1, elapsed_ms: 1 }),
+        Event::new(3, 3, EventKind::Skipped { path: latin1.clone(), reason: "exists".into() }),
+        Event::new(4, 4, EventKind::Error { path: Some(latin1.clone()), msg: "bad".into() }),
+        Event::new(5, 5, EventKind::Error { path: None, msg: "stopped".into() }),
+        Event::new(6, 6, EventKind::FileStart { path: "/src/café.flac".into(), size: 2 }),
+    ];
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = HistoryWriter::open(dir.path()).unwrap();
+    for e in &evs {
+        w.append(e).unwrap();
+    }
+    w.flush().unwrap();
+
+    let text = fs::read_to_string(dir.path().join(EVENTS_FILE)).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), evs.len());
+    assert_eq!(lines[1], r#"{"v":1,"seq":1,"t":1,"ev":"file_start","path":{"bytes":[47,115,114,99,47,99,97,102,233,46,102,108,97,99]},"size":1}"#);
+    // A UTF-8 path stays a plain string.
+    assert_eq!(lines[6], r#"{"v":1,"seq":6,"t":6,"ev":"file_start","path":"/src/café.flac","size":2}"#);
+    assert!(!lines[5].contains("path"));
+
+    assert_eq!(read_all(dir.path()), evs);
+    // The live stream uses the same encoding.
+    for e in &evs {
+        assert_eq!(&decode::<Event>(&encode(e).unwrap()).unwrap(), e);
+    }
+}

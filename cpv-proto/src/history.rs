@@ -41,10 +41,14 @@ impl HistoryWriter {
 
     /// Appends one event. It reaches the file when the buffer fills or on [`flush`].
     ///
+    /// The event is encoded whole before any byte is written, so an event that fails to encode
+    /// leaves no partial line behind.
+    ///
     /// [`flush`]: HistoryWriter::flush
     pub fn append(&mut self, ev: &Event) -> Result<(), ProtoError> {
-        serde_json::to_writer(&mut self.out, ev)?;
-        self.out.write_all(b"\n")?;
+        let mut line = serde_json::to_vec(ev)?;
+        line.push(b'\n');
+        self.out.write_all(&line)?;
         Ok(())
     }
 
