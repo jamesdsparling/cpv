@@ -23,7 +23,7 @@ use std::fs::remove_file;
 use std::ops::Range;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use cfg_if::cfg_if;
@@ -121,11 +121,27 @@ impl CopyDriver for Driver {
 
 // ********************************************************************** //
 
+/// The first block error of the job, shared by the blocks on the pool;
+/// the dispatcher fails the copy with it once the pool has finished.
+type BlockFailure = Arc<Mutex<Option<String>>>;
+
+fn record_failure(failure: &BlockFailure, msg: String) {
+    let mut f = failure.lock().unwrap_or_else(|e| e.into_inner());
+    if f.is_none() {
+        *f = Some(msg);
+    }
+}
+
+fn take_failure(failure: &BlockFailure) -> Option<String> {
+    failure.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 fn queue_file_range(
     handle: &Arc<CopyHandle>,
     range: Range<u64>,
     pool: &ThreadPool,
     status_channel: &Arc<dyn StatusUpdater>,
+    failure: &BlockFailure,
 ) -> Result<u64> {
     let len = range.end - range.start;
     let bsize = handle.config.block_size;
@@ -134,6 +150,7 @@ fn queue_file_range(
     for blkn in 0..blocks {
         let harc = handle.clone();
         let stat_tx = status_channel.clone();
+        let fail = failure.clone();
         let bytes = cmp::min(len - (blkn * bsize), bsize);
         let off = range.start + (blkn * bsize);
 
@@ -150,9 +167,11 @@ fn queue_file_range(
                 }
                 Err(e) => {
                     // A failed block leaves the file incomplete: mark it
-                    // aborted so the last drop removes it.
+                    // aborted so the last drop removes it, and record the
+                    // error so the dispatcher fails the copy.
                     error!("Error copying: aborting.");
                     harc.abort();
+                    record_failure(&fail, e.to_string());
                     stat_tx.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))
                 }
             };
@@ -173,13 +192,14 @@ fn queue_file_blocks(
     status_channel: &Arc<dyn StatusUpdater>,
     config: &Arc<Config>,
     control: &JobControl,
+    failure: &BlockFailure,
 ) -> Result<u64> {
     // Put the open files in an Arc, which we drop once work has been
     // queued. This will keep the files open until all work has been
     // consumed, then close them. (This may be overkill; opening the
     // files in the workers would also be valid.)
     let harc = Arc::new(CopyHandle::new(source, dest, config, control)?);
-    let r = queue_handle_blocks(&harc, pool, status_channel);
+    let r = queue_handle_blocks(&harc, pool, status_channel, failure);
     if r.is_err() {
         // Nothing (or not all) was queued: the last drop removes the
         // destination instead of finalising it.
@@ -203,6 +223,7 @@ fn queue_handle_blocks(
     harc: &Arc<CopyHandle>,
     pool: &ThreadPool,
     status_channel: &Arc<dyn StatusUpdater>,
+    failure: &BlockFailure,
 ) -> Result<u64> {
     let len = harc.metadata.len();
 
@@ -213,7 +234,7 @@ fn queue_handle_blocks(
     }
 
     let queue_whole_file = || {
-        queue_file_range(harc, 0..len, pool, status_channel)
+        queue_file_range(harc, 0..len, pool, status_channel, failure)
     };
 
     if probably_sparse(&harc.infd)? {
@@ -222,7 +243,7 @@ fn queue_handle_blocks(
             let mut queued = 0;
             for ext in sparse_map {
                 if let Some(range) = clip_extent(ext.into(), len) {
-                    queued += queue_file_range(harc, range, pool, status_channel)?;
+                    queued += queue_file_range(harc, range, pool, status_channel, failure)?;
                 }
             }
             // The holes are not copied; count them as done.
@@ -255,6 +276,7 @@ fn dispatch_worker(
         // calculate it from ulimits.
         .queue_len(128)
         .build();
+    let failure: BlockFailure = Arc::new(Mutex::new(None));
     for op in file_q {
         if let Err(e) = control.check() {
             // Let the queued blocks see the cancel and remove their
@@ -262,12 +284,18 @@ fn dispatch_worker(
             copy_pool.join();
             return Err(e);
         }
+        // A failed block fails the copy, as in parfile: copy nothing
+        // more. Keep draining the queue so the walker ends cleanly and
+        // the block's error is the one reported.
+        if failure.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            continue;
+        }
         match op {
             Operation::Copy(from, to) => {
                 info!("Dispatch[{:?}]: Copy {:?} -> {:?}", thread::current().id(), from, to);
                 let size = from.metadata().map(|m| m.len()).unwrap_or(0);
                 stats.send(StatusUpdate::FileStart { path: from.clone(), size })?;
-                let r = queue_file_blocks(&from, &to, &copy_pool, stats, &config, &control);
+                let r = queue_file_blocks(&from, &to, &copy_pool, stats, &config, &control, &failure);
                 if let Err(e) = r {
                     stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
                     error!("Dispatcher: Error copying {from:?} -> {to:?}.");
@@ -314,6 +342,9 @@ fn dispatch_worker(
     if control.is_cancelled() {
         return Err(XcpError::Cancelled.into());
     }
+    if let Some(msg) = take_failure(&failure) {
+        return Err(XcpError::CopyError(msg).into());
+    }
 
     Ok(())
 }
@@ -332,6 +363,60 @@ mod tests {
         fn send(&self, _update: StatusUpdate) -> Result<()> {
             Ok(())
         }
+    }
+
+    // A block that fails (here: the source ends before the queued
+    // range) records the error and the destination is removed.
+    #[test]
+    fn failed_block_is_recorded() -> Result<()> {
+        let dir = TempDir::new()?;
+        let src = dir.path().join("short");
+        let dest = dir.path().join("copy");
+        fs::write(&src, vec![0x5au8; 100])?;
+
+        let config = Arc::new(Config { workers: 1, block_size: 4096, ..Config::default() });
+        let control = JobControl::new();
+        let pool = Builder::new().num_threads(1).build();
+        let updates: Arc<dyn StatusUpdater> = Arc::new(Discard);
+        let failure: BlockFailure = Arc::new(Mutex::new(None));
+        {
+            let harc = Arc::new(CopyHandle::new(&src, &dest, &config, &control)?);
+            queue_file_range(&harc, 0..8192, &pool, &updates, &failure)?;
+        }
+        pool.join();
+
+        assert!(take_failure(&failure).is_some());
+        assert!(!dest.exists());
+        Ok(())
+    }
+
+    // dispatch_worker fails the copy when a block failed, after the
+    // pool has finished, instead of returning Ok.
+    #[test]
+    fn dispatch_fails_on_failed_block() -> Result<()> {
+        let dir = TempDir::new()?;
+        // A directory as the source: its length is non-zero on most
+        // filesystems, but every block read fails.
+        let srcdir = dir.path().join("srcdir");
+        fs::create_dir(&srcdir)?;
+        for i in 0..64 {
+            fs::write(srcdir.join(format!("f{i}")), b"x")?;
+        }
+        if fs::metadata(&srcdir)?.len() == 0 {
+            eprintln!("skipping: directories have no length here");
+            return Ok(());
+        }
+
+        let config = Arc::new(Config { workers: 1, reflink: Reflink::Never, ..Config::default() });
+        let updates: Arc<dyn StatusUpdater> = Arc::new(Discard);
+        let (tx, rx) = cbc::unbounded();
+        tx.send(Operation::Copy(srcdir.clone(), dir.path().join("copy1")))?;
+        drop(tx);
+
+        let r = dispatch_worker(rx, &updates, config, JobControl::new());
+        assert!(r.is_err());
+        assert!(!dir.path().join("copy1").exists());
+        Ok(())
     }
 
     #[test]
