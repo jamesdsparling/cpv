@@ -218,6 +218,59 @@ fn overwrite_with_backup_keeps_old_symlink() {
     }
 }
 
+/// Replace the destination files `a` and `c` with symlinks to files
+/// outside the destination tree: `a` to an existing file, `c` to a
+/// missing one. Returns the two link targets.
+fn link_dest_files(t: &Tree) -> (PathBuf, PathBuf) {
+    let outside = t.dest.parent().unwrap();
+    let victim = outside.join("victim");
+    let missing = outside.join("missing");
+    fs::write(&victim, "victim").unwrap();
+    fs::remove_file(t.out.join("a")).unwrap();
+    symlink(&victim, t.out.join("a")).unwrap();
+    symlink(&missing, t.out.join("c")).unwrap();
+    (victim, missing)
+}
+
+#[test]
+fn copy_never_writes_through_destination_symlink() {
+    for conflict in [Conflict::Overwrite, Conflict::SkipIdentical] {
+        for drv in drivers() {
+            let t = tree();
+            let (victim, missing) = link_dest_files(&t);
+
+            let (r, _events) = run(drv, conflict, &t.src, &t.dest);
+            r.unwrap();
+            for (name, content) in [("a", "new a"), ("c", "only in source")] {
+                let p = t.out.join(name);
+                assert!(p.symlink_metadata().unwrap().is_file(), "{conflict:?} {drv:?}: {p:?}");
+                assert_eq!(fs::read_to_string(&p).unwrap(), content);
+            }
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "victim");
+            assert!(missing.symlink_metadata().is_err());
+        }
+    }
+}
+
+#[test]
+fn overwrite_with_backup_keeps_destination_symlink() {
+    for drv in drivers() {
+        let t = tree();
+        let (victim, missing) = link_dest_files(&t);
+
+        let config = Config { conflict: Conflict::Overwrite, backup: Backup::Numbered, ..Config::default() };
+        let (r, _events) = run_with(drv, config, &t.src, &t.dest);
+        r.unwrap();
+        assert!(t.out.join("a").symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read_to_string(t.out.join("a")).unwrap(), "new a");
+        assert_eq!(fs::read_link(t.out.join("a.~1~")).unwrap(), victim);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim");
+        assert!(t.out.join("c").symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read_link(t.out.join("c.~1~")).unwrap(), missing);
+        assert!(missing.symlink_metadata().is_err());
+    }
+}
+
 #[test]
 fn backup_renames_existing() {
     for drv in drivers() {

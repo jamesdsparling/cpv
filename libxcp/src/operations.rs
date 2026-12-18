@@ -16,7 +16,7 @@
 
 use std::os::unix::fs::{chown, MetadataExt};
 use std::{cmp, thread};
-use std::fs::{self, canonicalize, create_dir_all, read_link, remove_file, File, Metadata};
+use std::fs::{self, canonicalize, create_dir_all, read_link, remove_file, File, Metadata, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,7 +56,7 @@ impl CopyHandle {
 
         backup_existing(to, config)?;
 
-        let outfd = File::create(to)?;
+        let outfd = create_dest(to)?;
         allocate_file(&outfd, metadata.len())?;
 
         let handle = CopyHandle {
@@ -347,6 +347,21 @@ pub(crate) fn backup_existing(to: &Path, config: &Config) -> Result<()> {
         fs::rename(to, backup)?;
     }
     Ok(())
+}
+
+/// Create the destination file `to`, never writing through a symlink:
+/// a destination link (left after any backup) is removed and a regular
+/// file created in its place. `create_new` (O_EXCL) does not follow a
+/// link, so one that appears meanwhile fails the copy instead.
+fn create_dest(to: &Path) -> Result<File> {
+    let file = if to.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        debug!("Replacing destination symlink {to:?}");
+        remove_file(to)?;
+        OpenOptions::new().write(true).create_new(true).open(to)?
+    } else {
+        File::create(to)?
+    };
+    Ok(file)
 }
 
 /// Clear the way for a new symlink at `to`: back up (with
