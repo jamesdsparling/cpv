@@ -8,7 +8,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -51,8 +51,21 @@ struct Inner {
     /// `t` of the run so far, for a run resumed after an interruption.
     t_base: u64,
     run_start: Option<Instant>,
-    subscribers: Vec<mpsc::Sender<Event>>,
+    subscribers: Vec<Subscriber>,
     control: Option<JobControl>,
+}
+
+/// Events a subscriber may have queued before it is dropped as too slow. A client that keeps
+/// up never gets near it (a `progress` every 50 ms and two events per file); one that stopped
+/// reading would otherwise make the daemon hold every later event of the job in memory.
+/// Small under test, where each event costs a state change written to `job.json`.
+pub const SUBSCRIBER_QUEUE: usize = if cfg!(test) { 64 } else { 4096 };
+
+/// The job's end of a subscription.
+struct Subscriber {
+    tx: cbc::Sender<Event>,
+    /// Set when the subscriber is dropped because its queue was full.
+    lagged: Arc<AtomicBool>,
 }
 
 /// What [`Job::subscribe`] hands the connection: replay the history file up to `upto`
@@ -60,7 +73,22 @@ struct Inner {
 pub struct Subscription {
     pub dir: PathBuf,
     pub upto: Option<u64>,
-    pub live: Option<mpsc::Receiver<Event>>,
+    pub live: Option<Live>,
+}
+
+/// The live part of a subscription: events after `upto`, until the job ends or the
+/// subscriber falls [`SUBSCRIBER_QUEUE`] events behind.
+pub struct Live {
+    pub rx: cbc::Receiver<Event>,
+    lagged: Arc<AtomicBool>,
+}
+
+impl Live {
+    /// Whether the job dropped this subscriber because its queue was full (rather than because
+    /// the job ended). Meaningful once `rx` is disconnected.
+    pub fn lagged(&self) -> bool {
+        self.lagged.load(Ordering::Acquire)
+    }
 }
 
 impl Job {
@@ -229,9 +257,11 @@ impl Job {
             return Ok(Subscription { dir: self.dir.clone(), upto: None, live: None });
         };
         writer.flush()?;
-        let (tx, rx) = mpsc::channel();
-        inner.subscribers.push(tx);
-        Ok(Subscription { dir: self.dir.clone(), upto: Some(inner.next_seq), live: Some(rx) })
+        let (tx, rx) = cbc::bounded(SUBSCRIBER_QUEUE);
+        let lagged = Arc::new(AtomicBool::new(false));
+        inner.subscribers.push(Subscriber { tx, lagged: lagged.clone() });
+        let live = Live { rx, lagged };
+        Ok(Subscription { dir: self.dir.clone(), upto: Some(inner.next_seq), live: Some(live) })
     }
 
     /// Freezes the job's clock at its current `t`, so later events never go back in time.
@@ -254,7 +284,16 @@ impl Job {
         {
             error!("Job {}: cannot write history: {e}", self.id);
         }
-        inner.subscribers.retain(|s| s.send(ev.clone()).is_ok());
+        let id = &self.id;
+        inner.subscribers.retain(|s| match s.tx.try_send(ev.clone()) {
+            Ok(()) => true,
+            Err(cbc::TrySendError::Full(_)) => {
+                warn!("Job {id}: dropping a subscriber {SUBSCRIBER_QUEUE} events behind");
+                s.lagged.store(true, Ordering::Release);
+                false
+            }
+            Err(cbc::TrySendError::Disconnected(_)) => false,
+        });
     }
 
     fn set_state_locked(&self, inner: &mut Inner, state: JobState) {
@@ -280,7 +319,7 @@ impl Job {
         }
     }
 
-    fn begin_run(&self, control: JobControl, paused: bool) {
+    pub(crate) fn begin_run(&self, control: JobControl, paused: bool) {
         let mut inner = self.lock();
         let s = &mut inner.summary;
         s.files_total = None;
@@ -627,6 +666,7 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
 
     #[test]
     fn conflict_mapping() {
@@ -729,5 +769,30 @@ mod tests {
         assert_eq!((s.bytes_done, s.files_done), (10, 1));
         assert_eq!((s.files_total, s.bytes_total), (Some(2), Some(20)));
         assert_eq!((s.skipped, s.errors), (1, 1));
+    }
+
+    /// A subscriber that never reads is dropped once its queue fills; one that reads keeps
+    /// getting every event, and the job carries on.
+    #[test]
+    fn stalled_subscriber_is_dropped() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let job = Job::create(&store, JobId::new(20261218, 1), test_spec(), 0).unwrap();
+        job.begin_run(JobControl::new(), false);
+        let slow = job.subscribe().unwrap().live.unwrap();
+        let fast = job.subscribe().unwrap().live.unwrap();
+        let mut got = 0;
+        for _ in 0..SUBSCRIBER_QUEUE {
+            job.pause().unwrap();
+            job.resume_paused().unwrap();
+            got += fast.rx.try_iter().count();
+        }
+        assert_eq!(got, 2 * SUBSCRIBER_QUEUE);
+        assert!(!fast.lagged());
+        assert!(slow.lagged());
+        assert_eq!(slow.rx.try_iter().count(), SUBSCRIBER_QUEUE);
+        assert!(slow.rx.recv().is_err(), "dropped by the job");
+        assert_eq!(job.lock().subscribers.len(), 1);
+        assert_eq!(job.state(), JobState::Running);
     }
 }

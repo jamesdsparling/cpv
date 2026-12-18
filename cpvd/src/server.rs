@@ -2,7 +2,10 @@
 //!
 //! Only clients of the daemon's own uid are served (`SO_PEERCRED`); the socket itself is mode
 //! 0600 in a 0700 directory. A `subscribe` streams the job's events on its connection until the
-//! job ends (or the client goes away); the connection then takes requests again.
+//! job ends (or the client goes away); the connection then takes requests again. A subscriber
+//! that falls too far behind is dropped with an error reply naming the `from_seq` to subscribe
+//! again with, and a client that stops reading altogether is disconnected after
+//! [`WRITE_TIMEOUT`], so a stalled client never makes the daemon hold the job's events.
 
 use std::fs::{self, DirBuilder};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -12,12 +15,21 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use cpv_proto::history::HistoryReader;
 use cpv_proto::{Event, Op, ProtoError, Reply, Request};
+use crossbeam_channel::RecvTimeoutError;
 use log::{debug, error, info, warn};
+use rustix::net::RecvFlags;
 
 use crate::daemon::Daemon;
+
+/// How long a write to a client may block before the connection is given up.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often a subscription with no events (a paused job) checks that its client is still there.
+const PEER_CHECK: Duration = Duration::from_secs(1);
 
 /// First file descriptor passed by systemd socket activation.
 const SD_LISTEN_FDS_START: i32 = 3;
@@ -89,15 +101,19 @@ fn handle_conn(daemon: &Arc<Daemon>, stream: UnixStream) {
         warn!("Refusing a connection from another user");
         return;
     }
-    let reader = match stream.try_clone() {
-        Ok(s) => BufReader::new(s),
-        Err(e) => {
+    if let Err(e) = stream.set_write_timeout(Some(WRITE_TIMEOUT)) {
+        warn!("Cannot set the connection's write timeout: {e}");
+        return;
+    }
+    let (reader, probe) = match (stream.try_clone(), stream.try_clone()) {
+        (Ok(r), Ok(p)) => (BufReader::new(r), p),
+        (Err(e), _) | (_, Err(e)) => {
             warn!("Cannot clone the connection: {e}");
             return;
         }
     };
     let mut out = BufWriter::new(stream);
-    if let Err(e) = conn_loop(daemon, reader, &mut out) {
+    if let Err(e) = conn_loop(daemon, reader, &mut out, &probe) {
         debug!("Connection ended: {e}");
     }
 }
@@ -106,6 +122,7 @@ fn conn_loop(
     daemon: &Arc<Daemon>,
     reader: impl BufRead,
     out: &mut impl Write,
+    probe: &UnixStream,
 ) -> io::Result<()> {
     for line in reader.lines() {
         let line = line?;
@@ -135,7 +152,7 @@ fn conn_loop(
                 match daemon.subscribe(&job) {
                     Ok(sub) => {
                         send(out, &Reply::ok(r))?;
-                        stream_events(sub, from_seq, out)?;
+                        stream_events(sub, r, from_seq, out, probe)?;
                         continue;
                     }
                     Err(e) => Err(e),
@@ -151,11 +168,15 @@ fn conn_loop(
     Ok(())
 }
 
-/// Replays the history from `from_seq`, then forwards live events until the job ends.
+/// Replays the history from `from_seq`, then forwards live events until the job ends. A
+/// subscriber the job dropped as too slow gets an error reply for request `r` naming the
+/// `from_seq` to subscribe again with; a client found gone ends the connection.
 fn stream_events(
     sub: crate::job::Subscription,
+    r: u64,
     from_seq: u64,
     out: &mut impl Write,
+    probe: &UnixStream,
 ) -> io::Result<()> {
     let upto = sub.upto.unwrap_or(u64::MAX);
     for ev in HistoryReader::open(&sub.dir)? {
@@ -170,15 +191,42 @@ fn stream_events(
         }
     }
     out.flush()?;
-    if let Some(live) = sub.live {
-        for ev in live {
-            if ev.seq >= from_seq {
-                send_event(out, &ev)?;
-                out.flush()?;
+    let Some(live) = sub.live else { return Ok(()) };
+    let mut next = from_seq.max(upto);
+    loop {
+        match live.rx.recv_timeout(PEER_CHECK) {
+            Ok(ev) => {
+                if ev.seq >= from_seq {
+                    send_event(out, &ev)?;
+                    out.flush()?;
+                }
+                next = next.max(ev.seq + 1);
             }
+            Err(RecvTimeoutError::Timeout) => {
+                if peer_gone(probe) {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "client went away"));
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+    if live.lagged() {
+        info!("Request {r}: subscriber too slow, dropped before event {next}");
+        let msg = format!("subscriber too slow: subscribe again with from_seq {next}");
+        send(out, &Reply::err(Some(r), msg))?;
+    }
     Ok(())
+}
+
+/// Whether the client closed its end: a peek that finds end of file (or a reset) rather than
+/// data or nothing yet. Requests the client already sent stay queued for [`conn_loop`].
+fn peer_gone(stream: &UnixStream) -> bool {
+    let mut buf = [0u8; 1];
+    match rustix::net::recv(stream, &mut buf[..], RecvFlags::PEEK | RecvFlags::DONTWAIT) {
+        Ok((0, _)) => true,
+        Ok(_) => false,
+        Err(e) => e != rustix::io::Errno::AGAIN && e != rustix::io::Errno::INTR,
+    }
 }
 
 fn send_event(out: &mut impl Write, ev: &Event) -> io::Result<()> {
@@ -192,4 +240,61 @@ fn send(out: &mut impl Write, reply: &Reply) -> io::Result<()> {
     out.write_all(line.as_bytes())?;
     out.write_all(b"\n")?;
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::job::{Job, SUBSCRIBER_QUEUE};
+    use crate::store::Store;
+    use cpv_proto::{Incoming, JobId, JobSpec};
+    use libxcp::control::JobControl;
+
+    /// A subscriber the job dropped as too slow gets the events queued before the drop, then an
+    /// error reply naming the `from_seq` to subscribe again with.
+    #[test]
+    fn too_slow_subscriber_gets_an_error_reply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let spec = JobSpec {
+            mode: Default::default(),
+            sources: vec!["/a".into()],
+            dest: "/b".into(),
+            options: Default::default(),
+            origin: None,
+        };
+        let job = Job::create(&store, JobId::new(20261218, 1), spec, 0).unwrap();
+        job.begin_run(JobControl::new(), false);
+        let sub = job.subscribe().unwrap();
+        let upto = sub.upto.unwrap();
+        for _ in 0..SUBSCRIBER_QUEUE {
+            job.pause().unwrap();
+            job.resume_paused().unwrap();
+        }
+        let (probe, _client) = UnixStream::pair().unwrap();
+        let mut out = Vec::new();
+        stream_events(sub, 7, upto, &mut out, &probe).unwrap();
+        let lines: Vec<Incoming> =
+            String::from_utf8(out).unwrap().lines().map(|l| Incoming::decode(l).unwrap()).collect();
+        assert_eq!(lines.len(), SUBSCRIBER_QUEUE + 1);
+        let next = upto + SUBSCRIBER_QUEUE as u64;
+        match lines.last().unwrap() {
+            Incoming::Reply(r) => {
+                assert_eq!((r.req, r.ok), (Some(7), false));
+                assert!(r.error.as_ref().unwrap().ends_with(&format!("from_seq {next}")), "{r:?}");
+            }
+            Incoming::Event(e) => panic!("expected the error reply, got {e:?}"),
+        }
+    }
+
+    #[test]
+    fn peer_gone_sees_a_closed_client() {
+        let (probe, client) = UnixStream::pair().unwrap();
+        assert!(!peer_gone(&probe));
+        (&client).write_all(b"{}\n").unwrap();
+        assert!(!peer_gone(&probe), "unread requests are not a hangup");
+        let (probe, client) = UnixStream::pair().unwrap();
+        drop(client);
+        assert!(peer_gone(&probe));
+    }
 }
