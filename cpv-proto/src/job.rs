@@ -171,8 +171,9 @@ pub struct JobSpec {
 }
 
 impl JobSpec {
-    /// Checks what the daemon must refuse: no sources, or a relative path (the daemon's working
-    /// directory is not the client's, so clients send absolute, canonicalised paths).
+    /// Checks what the daemon must refuse: no sources, a relative path (the daemon's working
+    /// directory is not the client's, so clients send absolute, canonicalised paths), or a
+    /// `verify` other than the default on a copy job (only a move verifies).
     pub fn validate(&self) -> Result<(), String> {
         if self.sources.is_empty() {
             return Err("no sources given".into());
@@ -183,6 +184,9 @@ impl JobSpec {
         }
         if relative(&self.dest) {
             return Err(format!("destination path is not absolute: {}", self.dest.display()));
+        }
+        if self.mode == Mode::Copy && !self.options.verify.is_default() {
+            return Err("verify applies to move jobs only".into());
         }
         Ok(())
     }
@@ -287,6 +291,11 @@ mod tests {
         let mut empty = spec("/a", "/b");
         empty.sources.clear();
         assert!(empty.validate().is_err());
+        let mut verified = spec("/a", "/b");
+        verified.options.verify = Verify::Contents;
+        assert!(verified.validate().unwrap_err().contains("verify"));
+        verified.mode = Mode::Move;
+        assert!(verified.validate().is_ok());
     }
 
     #[test]
