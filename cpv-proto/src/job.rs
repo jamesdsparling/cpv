@@ -139,7 +139,9 @@ pub struct Options {
 pub struct JobSpec {
     #[serde(default)]
     pub mode: Mode,
+    #[serde(with = "crate::wire_path::vec")]
     pub sources: Vec<PathBuf>,
+    #[serde(with = "crate::wire_path")]
     pub dest: PathBuf,
     #[serde(default)]
     pub options: Options,

@@ -226,3 +226,53 @@ fn incoming_tells_replies_from_events() {
         Err(ProtoError::Version { found: 2 })
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_job_paths_round_trip_as_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    let latin1 = |b: &[u8]| PathBuf::from(OsStr::from_bytes(b));
+    let spec = JobSpec {
+        mode: Mode::Copy,
+        sources: vec![latin1(b"/a/caf\xe9"), "/a/y".into()],
+        dest: latin1(b"/b/\xff"),
+        options: Options::default(),
+        origin: None,
+    };
+
+    let start = Request::new(1, Op::Start(spec.clone()));
+    let line = encode(&start).unwrap();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    same_json(&v["sources"].to_string(), r#"[{"bytes":[47,97,47,99,97,102,233]},"/a/y"]"#);
+    same_json(&v["dest"].to_string(), r#"{"bytes":[47,98,47,255]}"#);
+    assert_eq!(decode::<Request>(&line).unwrap(), start);
+
+    let ev = Event::new(
+        0,
+        0,
+        EventKind::Job { id: id("20261208-0007"), spec: spec.clone(), created: "2026-12-08T14:03:11Z".into() },
+    );
+    assert_eq!(decode::<Event>(&encode(&ev).unwrap()).unwrap(), ev);
+
+    let summary = JobSummary {
+        id: id("20261208-0007"),
+        spec,
+        state: JobState::Running,
+        files_total: None,
+        bytes_total: None,
+        files_done: 0,
+        bytes_done: 0,
+        skipped: 0,
+        errors: 0,
+        speed: None,
+        eta: None,
+        created: "2026-12-08T14:03:11Z".into(),
+        started: None,
+        ended: None,
+    };
+    let reply = Reply::jobs(2, vec![summary]);
+    assert_eq!(decode::<Reply>(&encode(&reply).unwrap()).unwrap(), reply);
+}
