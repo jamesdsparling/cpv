@@ -34,7 +34,7 @@ use blocking_threadpool::{Builder, ThreadPool};
 
 use crate::config::Config;
 use crate::control::JobControl;
-use crate::drivers::{collect_join, copy_special, CopyDriver, Failures};
+use crate::drivers::{collect_join, copy_special, is_disk_full, CopyDriver, Failures};
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
 use crate::operations::{replace_link_target, CopyHandle, Operation, tree_walker};
@@ -260,22 +260,7 @@ fn queue_file_range(
                 Ok(bytes) => {
                     stat_tx.send(StatusUpdate::Copied(bytes as u64))
                 }
-                Err(e) => {
-                    // A failed block leaves the file incomplete: mark it
-                    // aborted so the last drop removes it, and record the
-                    // error once per file: counted in keep-going mode,
-                    // otherwise kept so the dispatcher fails the copy.
-                    harc.abort();
-                    if harc.failed.swap(true, Ordering::Relaxed) {
-                        Ok(())
-                    } else if fail.files.keep_going() {
-                        fail.files.record(&harc.end.path, &e, &stat_tx)
-                    } else {
-                        error!("Error copying: aborting.");
-                        record_failure(&fail, e.to_string());
-                        stat_tx.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))
-                    }
-                }
+                Err(e) => block_failed(&harc, &fail, &e, &stat_tx),
             };
             if let Err(e) = stat_result {
                 let msg = format!("Failed to send status update message. This should not happen; aborting. Error: {e}");
@@ -285,6 +270,23 @@ fn queue_file_range(
         });
     }
     Ok(len)
+}
+
+/// A failed block leaves the file incomplete: mark it aborted so the
+/// last drop removes it, and record the error once per file: counted in
+/// keep-going mode, otherwise (and for a full disk, which would fail
+/// every further file) kept so the dispatcher fails the copy.
+fn block_failed(harc: &BlockFile, fail: &BlockFailure, e: &libfs::Error, stat_tx: &Arc<dyn StatusUpdater>) -> Result<()> {
+    harc.abort();
+    if harc.failed.swap(true, Ordering::Relaxed) {
+        Ok(())
+    } else if fail.files.keep_going() && !is_disk_full(std::iter::once(e as &(dyn std::error::Error + 'static))) {
+        fail.files.record(&harc.end.path, e, stat_tx)
+    } else {
+        error!("Error copying: aborting.");
+        record_failure(fail, e.to_string());
+        stat_tx.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))
+    }
 }
 
 fn queue_file_blocks(
@@ -422,7 +424,10 @@ fn dispatch_worker(
                 let r = symlink(&from, &to);
                 if let Err(e) = r {
                     if failure.files.keep_going() {
-                        failure.files.record(&from, &e, stats)?;
+                        if let Err(e) = failure.files.go_on(&from, e.into(), stats) {
+                            copy_pool.join();
+                            return Err(e);
+                        }
                         continue;
                     }
                     stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
@@ -557,6 +562,34 @@ mod tests {
         assert!(!has_failure(&failure));
         let r = failure.files.result();
         assert!(matches!(r.unwrap_err().downcast_ref::<XcpError>(), Some(XcpError::FilesFailed(1))));
+        assert_eq!(errors.0.lock().unwrap().len(), 1);
+        assert!(!dest.exists());
+        Ok(())
+    }
+
+    // In keep-going mode a block that fails with ENOSPC is not just
+    // counted: it is kept as the first error, so the dispatcher queues
+    // no more files and fails the copy, and it is reported.
+    #[test]
+    fn keep_going_full_disk_block_stops_copy() -> Result<()> {
+        let dir = TempDir::new()?;
+        let src = dir.path().join("src");
+        let dest = dir.path().join("copy");
+        fs::write(&src, vec![0x5au8; 100])?;
+
+        let config = Arc::new(Config { workers: 1, block_size: 4096, keep_going: true, ..Config::default() });
+        let control = JobControl::new();
+        let errors = Arc::new(Errors::default());
+        let updates: Arc<dyn StatusUpdater> = errors.clone();
+        let failure = new_failure(&config);
+        {
+            let harc = BlockFile::new(&src, &dest, 100, &config, &control, &updates)?;
+            let enospc = libfs::Error::IOError(std::io::Error::from_raw_os_error(28));
+            block_failed(&harc, &failure, &enospc, &updates)?;
+        }
+
+        assert!(has_failure(&failure));
+        assert!(failure.files.result().is_ok(), "a full disk is not counted as a failed file");
         assert_eq!(errors.0.lock().unwrap().len(), 1);
         assert!(!dest.exists());
         Ok(())

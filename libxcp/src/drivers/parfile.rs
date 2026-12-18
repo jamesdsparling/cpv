@@ -110,6 +110,10 @@ fn copy_worker(
     debug!("Starting copy worker {:?}", thread::current().id());
     for op in work {
         control.check()?;
+        if failures.stopped() {
+            debug!("Copy worker {:?}: disk full, stopping", thread::current().id());
+            break;
+        }
         debug!("Received operation {op:?}");
 
         match op {
@@ -152,7 +156,7 @@ fn copy_worker(
                 }
                 if let Err(e) = symlink(&from, &to) {
                     if failures.keep_going() {
-                        failures.record(&from, &e, &updates)?;
+                        failures.go_on(&from, e.into(), &updates)?;
                         continue;
                     }
                     updates.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
@@ -189,6 +193,48 @@ mod tests {
             self.0.lock().unwrap().push(update);
             Ok(())
         }
+    }
+
+    /// Counts `FileStart` and `Error` updates and fails every `Copied`
+    /// with ENOSPC, as a full destination would.
+    #[derive(Default)]
+    struct FullDisk {
+        starts: Mutex<u32>,
+        errors: Mutex<u32>,
+    }
+
+    impl StatusUpdater for FullDisk {
+        fn send(&self, update: StatusUpdate) -> Result<()> {
+            match update {
+                StatusUpdate::FileStart { .. } => *self.starts.lock().unwrap() += 1,
+                StatusUpdate::Error(_) => *self.errors.lock().unwrap() += 1,
+                StatusUpdate::Copied(_) => return Err(std::io::Error::from_raw_os_error(28).into()),
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    // In keep-going mode a full disk stops the copy at the first file
+    // and is reported, instead of failing every remaining file.
+    #[test]
+    fn keep_going_stops_on_full_disk() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        for i in 0..5 {
+            fs::write(src.join(format!("f{i}")), b"data").unwrap();
+        }
+        let dest = dir.path().join("dest");
+
+        let config = Arc::new(Config { workers: 1, keep_going: true, ..Config::default() });
+        let updates = Arc::new(FullDisk::default());
+        let r = Driver::new(config).unwrap().copy(vec![src], &dest, updates.clone());
+
+        let err = r.unwrap_err();
+        assert!(crate::drivers::is_disk_full(err.chain()), "not the ENOSPC error: {err}");
+        assert_eq!(*updates.starts.lock().unwrap(), 1, "copy went on after a full disk");
+        assert_eq!(*updates.errors.lock().unwrap(), 1);
     }
 
     #[test]

@@ -35,12 +35,14 @@ pub mod parfile;
 #[cfg(feature = "parblock")]
 pub mod parblock;
 
+use std::error::Error;
 use std::fmt::Display;
 use std::fs::remove_file;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::result;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -110,15 +112,23 @@ pub(crate) fn collect_join(
 pub(crate) struct Failures {
     keep_going: bool,
     count: AtomicU64,
+    /// A full disk stopped the copy: workers take no more files.
+    stopped: AtomicBool,
 }
 
 impl Failures {
     pub(crate) fn new(config: &Config) -> Self {
-        Self { keep_going: config.keep_going, count: AtomicU64::new(0) }
+        Self { keep_going: config.keep_going, count: AtomicU64::new(0), stopped: AtomicBool::new(false) }
     }
 
     pub(crate) fn keep_going(&self) -> bool {
         self.keep_going
+    }
+
+    /// A full disk stopped the copy in keep-going mode: copy no more
+    /// files.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
     }
 
     /// Count a failed file and report its error once, naming `path`.
@@ -130,9 +140,19 @@ impl Failures {
 
     /// In keep-going mode, record `err` for `path` and return `Ok` so
     /// the caller goes on with the next file. Otherwise, and for errors
-    /// that stop any copy (a cancel, [Conflict::Abort]), return `err`.
+    /// that stop any copy (a cancel, [Conflict::Abort], a full disk),
+    /// return `err`. A full disk is reported and stops the other
+    /// workers too.
     pub(crate) fn go_on(&self, path: &Path, err: anyhow::Error, updates: &Arc<dyn StatusUpdater>) -> Result<()> {
-        if !self.keep_going || stops_copy(&err) {
+        if !self.keep_going {
+            return Err(err);
+        }
+        if stops_copy(&err) {
+            if is_disk_full(err.chain()) {
+                self.stopped.store(true, Ordering::Relaxed);
+                error!("Error copying {path:?}: {err}; disk full, stopping.");
+                updates.send(StatusUpdate::Error(XcpError::CopyError(format!("{}: {err}", path.display()))))?;
+            }
             return Err(err);
         }
         self.record(path, &err, updates)
@@ -152,6 +172,26 @@ impl Failures {
 fn stops_copy(err: &anyhow::Error) -> bool {
     is_cancelled_error(err)
         || matches!(err.downcast_ref::<XcpError>(), Some(XcpError::DestinationExists(..)))
+        || is_disk_full(err.chain())
+}
+
+/// Whether an error in `chain` (an error and its sources) is ENOSPC or
+/// EDQUOT: the destination is full, so every further file would fail.
+pub(crate) fn is_disk_full<'a>(mut chain: impl Iterator<Item = &'a (dyn Error + 'static)>) -> bool {
+    fn full(kind: io::ErrorKind) -> bool {
+        matches!(kind, io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
+    }
+    chain.any(|e| {
+        if let Some(io) = e.downcast_ref::<io::Error>() {
+            return full(io.kind());
+        }
+        // libfs::Error is transparent: its source skips the wrapped error.
+        match e.downcast_ref::<libfs::Error>() {
+            Some(libfs::Error::IOError(io)) => full(io.kind()),
+            Some(libfs::Error::OSError(errno)) => full(io::Error::from_raw_os_error(errno.raw_os_error()).kind()),
+            _ => false,
+        }
+    })
 }
 
 /// Create the special file (fifo, device) `to` like `from`, handling an
@@ -178,6 +218,55 @@ mod tests {
 
     fn other_error() -> thread::Result<Result<()>> {
         Ok(Err(XcpError::CopyError("No space left on device".to_string()).into()))
+    }
+
+    // Linux errno values.
+    const ENOSPC: i32 = 28;
+    const EDQUOT: i32 = 122;
+    const EACCES: i32 = 13;
+
+    fn os_error(code: i32) -> anyhow::Error {
+        io::Error::from_raw_os_error(code).into()
+    }
+
+    /// Keeps the `Error` updates.
+    struct Errors(std::sync::Mutex<Vec<String>>);
+
+    impl StatusUpdater for Errors {
+        fn send(&self, update: StatusUpdate) -> Result<()> {
+            if let StatusUpdate::Error(e) = update {
+                self.0.lock().unwrap().push(e.to_string());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn full_disk_stops_copy() {
+        assert!(stops_copy(&os_error(ENOSPC)));
+        assert!(stops_copy(&os_error(EDQUOT)));
+        assert!(stops_copy(&os_error(ENOSPC).context("writing block")));
+        assert!(stops_copy(&libfs::Error::IOError(io::Error::from_raw_os_error(EDQUOT)).into()));
+        assert!(!stops_copy(&os_error(EACCES)));
+        assert!(!stops_copy(&XcpError::CopyError("No space left on device".to_string()).into()));
+    }
+
+    // In keep-going mode a full disk is reported, stops the workers and
+    // fails the copy; another error is counted and the copy goes on.
+    #[test]
+    fn keep_going_stops_on_full_disk() {
+        let failures = Failures::new(&Config { keep_going: true, ..Config::default() });
+        let errors = Arc::new(Errors(std::sync::Mutex::new(Vec::new())));
+        let updates: Arc<dyn StatusUpdater> = errors.clone();
+
+        assert!(failures.go_on(Path::new("a"), os_error(EACCES), &updates).is_ok());
+        assert!(!failures.stopped());
+        let r = failures.go_on(Path::new("b"), os_error(ENOSPC), &updates);
+        assert!(is_disk_full(r.unwrap_err().chain()));
+        assert!(failures.stopped());
+        let errors = errors.0.lock().unwrap();
+        assert_eq!(errors.len(), 2);
+        assert!(errors[1].starts_with("Error during copy: b: "), "{}", errors[1]);
     }
 
     #[test]
