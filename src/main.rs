@@ -14,6 +14,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+mod client;
 mod graph;
 mod options;
 mod progress;
@@ -96,6 +97,9 @@ fn opts_check(opts: &Opts) -> Result<()> {
 fn main() -> Result<()> {
     let opts = Opts::from_args()?;
     init_logging(&opts)?;
+    if let Some(cmd) = &opts.command {
+        return client::run(cmd, &opts);
+    }
     opts_check(&opts)?;
 
     let (dest, source_patterns) = match opts.target_directory {

@@ -14,7 +14,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use clap::{ArgAction, Parser};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
 use libxcp::config::{Backup, Config, Conflict, Reflink};
 use log::LevelFilter;
@@ -28,12 +28,17 @@ use libxcp::errors::Result;
     name = "xcp",
     about = "A (partial) clone of the Unix `cp` command with progress and pluggable drivers.",
     version,
+    args_conflicts_with_subcommands = true,
 )]
 pub struct Opts {
+    /// Daemon subcommand; without one, an in-process copy of PATHS.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Verbosity.
     ///
     /// Can be specified multiple times to increase logging.
-    #[arg(short, long, action = ArgAction::Count)]
+    #[arg(short, long, action = ArgAction::Count, global = true)]
     pub verbose: u8,
 
     /// Copy directories recursively
@@ -89,7 +94,7 @@ pub struct Opts {
     pub glob: bool,
 
     /// Disable progress bar.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub no_progress: bool,
 
     /// Do not copy the file permissions.
@@ -122,11 +127,11 @@ pub struct Opts {
     ///
     /// 'a' is compact, 'b' minimal, 'c' detailed, 'd' adds a separate
     /// progress bar, and 'full' fills the terminal.
-    #[arg(long, value_enum, default_value = "a")]
+    #[arg(long, value_enum, default_value = "a", global = true)]
     pub style: crate::graph::GraphStyle,
 
     /// Use the classic single-line progress bar.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub classic: bool,
 
     /// Target should not be a directory.
@@ -172,6 +177,125 @@ pub struct Opts {
     ///
     /// Source and destination files, or multiple source(s) to a directory.
     pub paths: Vec<String>,
+}
+
+/// Subcommands that talk to the copy daemon `cpvd` over its socket. The daemon owns the jobs,
+/// so they keep running when this program exits.
+#[derive(Clone, Debug, Subcommand)]
+pub enum Command {
+    /// Queue a copy job in the daemon, print its id and return at once.
+    Start(StartArgs),
+    /// List the daemon's jobs: running, queued and interrupted ones, or all with --all.
+    Jobs {
+        /// Also list ended jobs whose history is kept.
+        #[arg(long)]
+        all: bool,
+        /// Print the job summaries as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        conn: ConnArgs,
+    },
+    /// Show a job's progress from its start, then follow it live. Detaching (q or Ctrl-C) leaves
+    /// the job running.
+    Attach {
+        /// Job id (YYYYMMDD-NNNN); the newest running job if not given.
+        id: Option<String>,
+        #[command(flatten)]
+        conn: ConnArgs,
+    },
+    /// Pause a running job.
+    Pause(JobArgs),
+    /// Resume a paused job, or queue an interrupted one again.
+    Resume(JobArgs),
+    /// Cancel a job; files already copied stay.
+    Cancel(JobArgs),
+    /// Drop an ended job and its history.
+    Forget(JobArgs),
+}
+
+/// Where the daemon listens.
+#[derive(Clone, Debug, Args)]
+pub struct ConnArgs {
+    /// The daemon's socket [default: $XDG_RUNTIME_DIR/cpv/cpvd.sock]
+    #[arg(long)]
+    pub socket: Option<std::path::PathBuf>,
+}
+
+/// A subcommand that acts on one job.
+#[derive(Clone, Debug, Args)]
+pub struct JobArgs {
+    /// Job id (YYYYMMDD-NNNN).
+    pub id: String,
+    #[command(flatten)]
+    pub conn: ConnArgs,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct StartArgs {
+    /// What to do when a destination file exists.
+    #[arg(long, value_enum, default_value = "skip")]
+    pub conflict: ConflictArg,
+
+    /// Whether to reflink, as for the in-process copy.
+    #[arg(long, value_enum, default_value = "auto")]
+    pub reflink: ReflinkArg,
+
+    /// Sync each file to disk after writing.
+    #[arg(long)]
+    pub fsync: bool,
+
+    /// Copy driver.
+    #[arg(long, value_enum, default_value = "parfile")]
+    pub driver: DriverArg,
+
+    /// Who starts the job, shown by `jobs` (for example "nautilus").
+    #[arg(long, default_value = "cli")]
+    pub origin: String,
+
+    /// Print the job id as JSON: {"job":"YYYYMMDD-NNNN"}.
+    #[arg(long, conflicts_with = "wait")]
+    pub json: bool,
+
+    /// Attach to the job instead of returning at once.
+    #[arg(long)]
+    pub wait: bool,
+
+    #[command(flatten)]
+    pub conn: ConnArgs,
+
+    /// Source(s) and destination; several sources need a destination directory.
+    #[arg(required = true, num_args = 2..)]
+    pub paths: Vec<std::path::PathBuf>,
+}
+
+/// `start --conflict`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ConflictArg {
+    /// Leave the existing file (the default; non-destructive).
+    Skip,
+    /// Skip when size and mtime match the source, else overwrite.
+    SkipIdentical,
+    Overwrite,
+    /// Rename the existing file out of the way first.
+    Backup,
+    /// Stop the job at the first existing file.
+    Abort,
+}
+
+/// `start --reflink`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ReflinkArg {
+    Auto,
+    Always,
+    Never,
+}
+
+/// `start --driver`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum DriverArg {
+    Parfile,
+    Parblock,
 }
 
 impl Opts {
