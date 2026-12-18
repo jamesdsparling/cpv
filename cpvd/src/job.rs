@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 use cpv_proto::history::HistoryWriter;
 use cpv_proto::{Conflict, Driver, Event, EventKind, JobId, JobSpec, JobState, JobSummary, Reflink};
 use crossbeam_channel as cbc;
-use libxcp::config::{Backup, Config};
+use libxcp::config::{Config, Conflict as XcpConflict};
 use libxcp::control::{JobControl, is_cancelled_error};
 use libxcp::drivers::{Drivers, load_driver};
 use libxcp::errors::Result as XcpResult;
-use libxcp::feedback::{StatusUpdate, StatusUpdater};
+use libxcp::feedback::{SkipReason, StatusUpdate, StatusUpdater};
 use log::{error, info, warn};
 
 use crate::store::{Store, history_tail};
@@ -380,14 +380,13 @@ pub fn xcp_config(opts: &cpv_proto::Options) -> Result<Config, String> {
         },
         ..Config::default()
     };
-    match opts.conflict {
-        Conflict::Overwrite => {}
-        Conflict::Abort => config.no_clobber = true,
-        Conflict::Backup => config.backup = Backup::Numbered,
-        Conflict::Skip | Conflict::SkipIdentical => {
-            return Err("conflict policies skip and skip-identical are not supported yet".into());
-        }
-    }
+    config.conflict = match opts.conflict {
+        Conflict::Overwrite => XcpConflict::Overwrite,
+        Conflict::Skip => XcpConflict::Skip,
+        Conflict::SkipIdentical => XcpConflict::SkipIdentical,
+        Conflict::Backup => XcpConflict::Backup,
+        Conflict::Abort => XcpConflict::Abort,
+    };
     Ok(config)
 }
 
@@ -537,6 +536,13 @@ impl Recorder {
                 let elapsed_ms = elapsed.as_millis() as u64;
                 self.job.record(EventKind::FileEnd { path, size, elapsed_ms });
             }
+            StatusUpdate::Skipped { path, reason } => {
+                let reason = match reason {
+                    SkipReason::Exists => "exists",
+                    SkipReason::Identical => "identical",
+                };
+                self.job.record(EventKind::Skipped { path, reason: reason.into() });
+            }
             StatusUpdate::Error(e) => {
                 self.errors += 1;
                 self.job.record(EventKind::Error { path: None, msg: e.to_string() });
@@ -579,11 +585,16 @@ mod tests {
     fn conflict_mapping() {
         let opts = |conflict| cpv_proto::Options { conflict, ..Default::default() };
         let c = xcp_config(&opts(Conflict::Overwrite)).unwrap();
-        assert!(!c.no_clobber);
-        assert_eq!(c.backup, Backup::None);
+        assert_eq!(c.conflict, XcpConflict::Overwrite);
         assert_eq!(c.block_size, BLOCK_SIZE);
-        assert!(xcp_config(&opts(Conflict::Abort)).unwrap().no_clobber);
-        assert_eq!(xcp_config(&opts(Conflict::Backup)).unwrap().backup, Backup::Numbered);
+        for (ours, theirs) in [
+            (Conflict::Skip, XcpConflict::Skip),
+            (Conflict::SkipIdentical, XcpConflict::SkipIdentical),
+            (Conflict::Backup, XcpConflict::Backup),
+            (Conflict::Abort, XcpConflict::Abort),
+        ] {
+            assert_eq!(xcp_config(&opts(ours)).unwrap().conflict, theirs);
+        }
     }
 
     fn test_spec() -> JobSpec {
