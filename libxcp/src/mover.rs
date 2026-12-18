@@ -196,6 +196,9 @@ fn check_not_inside(source: &Path, target: &Path) -> Result<()> {
         Some(name) => parent.join(name),
         None => parent,
     };
+    if resolved == src {
+        return Err(XcpError::InvalidDestination("Source and destination are the same.").into());
+    }
     if resolved.starts_with(&src) {
         return Err(XcpError::InvalidDestination("Cannot move a source into itself.").into());
     }
@@ -262,8 +265,16 @@ fn delete_source(
         let target = if empty_path(rel) { target_base.to_path_buf() } else { target_base.join(rel) };
         let meta = from.symlink_metadata()?;
 
-        if meta.is_dir() {
+        // Decide on `epath` itself: with `dereference` a link to a
+        // directory has a directory `meta`, but it is not one.
+        if epath.symlink_metadata()?.is_dir() {
             dirs.push(epath);
+            continue;
+        }
+        if meta.is_dir() {
+            // The copy made a directory for the link but did not follow
+            // it, so the link stays.
+            info!("Keeping {epath:?}: a link to a directory");
             continue;
         }
         if kept.contains(&from) {
@@ -639,6 +650,44 @@ mod tests {
         assert!(matches!(r.unwrap_err().downcast_ref::<XcpError>(), Some(XcpError::InvalidDestination(_))));
         check_moved(&src);
         assert!(!src.join("sub/src").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn dereferenced_directory_link_is_kept() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let src = make_tree(tmp.path());
+        let outside = tmp.path().join("outside");
+        create_dir_all(&outside)?;
+        write(outside.join("c"), "c")?;
+        symlink(&outside, src.join("dirlink"))?;
+        let dest = tmp.path().join("dest");
+        create_dir_all(&dest)?;
+        let rec = Arc::new(Recorder::default());
+        let config = Config { dereference: true, ..Config::default() };
+
+        run(Drivers::ParFile, config, vec![src.clone()], &dest, &rec, JobControl::new(), Verify::Size, true)?;
+
+        assert!(rec.errors().is_empty());
+        assert!(src.join("dirlink").symlink_metadata()?.is_symlink(), "directory link kept");
+        assert!(outside.join("c").exists());
+        assert!(!src.join("a").exists() && !src.join("sub").exists());
+        assert_eq!(fs::read(dest.join("src/a"))?, b"aaaaa");
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_move_onto_itself() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let src = make_tree(tmp.path());
+        let rec = Arc::new(Recorder::default());
+        let config = Config { no_target_directory: true, ..Config::default() };
+
+        let r = run(Drivers::ParFile, config, vec![src.clone()], &src, &rec, JobControl::new(), Verify::Size, true);
+
+        let err = r.unwrap_err();
+        assert!(err.to_string().contains("Source and destination are the same"), "{err}");
+        check_moved(&src);
         Ok(())
     }
 
