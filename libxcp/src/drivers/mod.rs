@@ -35,16 +35,23 @@ pub mod parfile;
 #[cfg(feature = "parblock")]
 pub mod parblock;
 
+use std::fmt::Display;
+use std::fs::remove_file;
 use std::path::{Path, PathBuf};
 use std::result;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use crate::config::Config;
+use libfs::copy_node;
+use log::error;
+
+use crate::config::{Config, Conflict};
 use crate::control::{is_cancelled_error, JobControl};
 use crate::errors::{Result, XcpError};
-use crate::feedback::StatusUpdater;
+use crate::feedback::{StatusUpdate, StatusUpdater};
+use crate::operations::backup_existing;
 
 /// The trait specifying driver operations; drivers should implement
 /// this.
@@ -96,6 +103,73 @@ pub(crate) fn collect_join(
         }
         Err(e) => Err(e),
     }
+}
+
+/// The per-file failures of a copy in keep-going mode
+/// ([Config::keep_going]).
+pub(crate) struct Failures {
+    keep_going: bool,
+    count: AtomicU64,
+}
+
+impl Failures {
+    pub(crate) fn new(config: &Config) -> Self {
+        Self { keep_going: config.keep_going, count: AtomicU64::new(0) }
+    }
+
+    pub(crate) fn keep_going(&self) -> bool {
+        self.keep_going
+    }
+
+    /// Count a failed file and report its error once, naming `path`.
+    pub(crate) fn record(&self, path: &Path, err: &dyn Display, updates: &Arc<dyn StatusUpdater>) -> Result<()> {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        error!("Error copying {path:?}: {err}; continuing.");
+        updates.send(StatusUpdate::Error(XcpError::CopyError(format!("{}: {err}", path.display()))))
+    }
+
+    /// In keep-going mode, record `err` for `path` and return `Ok` so
+    /// the caller goes on with the next file. Otherwise, and for errors
+    /// that stop any copy (a cancel, [Conflict::Abort]), return `err`.
+    pub(crate) fn go_on(&self, path: &Path, err: anyhow::Error, updates: &Arc<dyn StatusUpdater>) -> Result<()> {
+        if !self.keep_going || stops_copy(&err) {
+            return Err(err);
+        }
+        self.record(path, &err, updates)
+    }
+
+    /// The copy's result once all files are done: [XcpError::FilesFailed]
+    /// if any file failed.
+    pub(crate) fn result(&self) -> Result<()> {
+        match self.count.load(Ordering::Relaxed) {
+            0 => Ok(()),
+            n => Err(XcpError::FilesFailed(n).into()),
+        }
+    }
+}
+
+/// Errors that stop the copy even in keep-going mode.
+fn stops_copy(err: &anyhow::Error) -> bool {
+    is_cancelled_error(err)
+        || matches!(err.downcast_ref::<XcpError>(), Some(XcpError::DestinationExists(..)))
+}
+
+/// Create the special file (fifo, device) `to` like `from`, handling an
+/// existing destination by the conflict policy.
+pub(crate) fn copy_special(from: &Path, to: &Path, config: &Config) -> Result<()> {
+    let conflict = config.conflict_for(from);
+    if to.exists() {
+        if conflict == Conflict::Abort {
+            return Err(XcpError::DestinationExists("Destination file exists and --no-clobber is set.", to.to_path_buf()).into());
+        }
+        if conflict == Conflict::Backup {
+            backup_existing(to, conflict, config)?;
+        } else {
+            remove_file(to)?;
+        }
+    }
+    copy_node(from, to)?;
+    Ok(())
 }
 
 #[cfg(test)]

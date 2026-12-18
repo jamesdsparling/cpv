@@ -19,20 +19,18 @@
 
 use crossbeam_channel as cbc;
 use log::{debug, error, info};
-use libfs::copy_node;
-use std::fs::remove_file;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
-use crate::config::{Config, Conflict};
+use crate::config::Config;
 use crate::control::{is_cancelled_error, JobControl};
-use crate::drivers::{collect_join, CopyDriver};
+use crate::drivers::{collect_join, copy_special, CopyDriver, Failures};
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
-use crate::operations::{backup_existing, replace_link_target, CopyHandle, Operation, tree_walker};
+use crate::operations::{replace_link_target, CopyHandle, Operation, tree_walker};
 
 // ********************************************************************** //
 
@@ -71,6 +69,7 @@ impl CopyDriver for Driver {
 
         // Worker threads. Will consume work and then shutdown once the
         // queue is closed by the walker.
+        let failures = Arc::new(Failures::new(&self.config));
         let nworkers = self.config.num_workers();
         let mut joins = Vec::with_capacity(nworkers);
         for _ in 0..nworkers {
@@ -79,7 +78,8 @@ impl CopyDriver for Driver {
                 let sc = stats.clone();
                 let conf = self.config.clone();
                 let ctl = control.clone();
-                thread::spawn(move || copy_worker(wrx, &conf, sc, ctl))
+                let fl = failures.clone();
+                thread::spawn(move || copy_worker(wrx, &conf, sc, ctl, &fl))
             };
             joins.push(copy_worker);
         }
@@ -93,7 +93,7 @@ impl CopyDriver for Driver {
         if cancelled {
             return Err(XcpError::Cancelled.into());
         }
-        Ok(())
+        failures.result()
     }
 
 }
@@ -105,6 +105,7 @@ fn copy_worker(
     config: &Arc<Config>,
     updates: Arc<dyn StatusUpdater>,
     control: JobControl,
+    failures: &Failures,
 ) -> Result<()> {
     debug!("Starting copy worker {:?}", thread::current().id());
     for op in work {
@@ -134,16 +135,26 @@ fn copy_worker(
                         info!("Worker[{:?}]: Cancelled during {:?}", thread::current().id(), from);
                         return Err(e)
                     }
-                    updates.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
-                    error!("Error copying: {from:?} -> {to:?}; aborting.");
-                    return Err(e)
+                    if !failures.keep_going() {
+                        updates.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
+                        error!("Error copying: {from:?} -> {to:?}; aborting.");
+                        return Err(e)
+                    }
+                    failures.go_on(&from, e, &updates)?;
                 }
             }
 
             Operation::Link(from, to) => {
                 info!("Worker[{:?}]: Symlink {:?} -> {:?}", thread::current().id(), from, to);
-                replace_link_target(&to, config)?;
+                if let Err(e) = replace_link_target(&to, config) {
+                    failures.go_on(&from, e, &updates)?;
+                    continue;
+                }
                 if let Err(e) = symlink(&from, &to) {
+                    if failures.keep_going() {
+                        failures.record(&from, &e, &updates)?;
+                        continue;
+                    }
                     updates.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
                     error!("Error symlinking: {from:?} -> {to:?}; aborting.");
                     return Err(e.into())
@@ -152,18 +163,9 @@ fn copy_worker(
 
             Operation::Special(from, to) => {
                 info!("Worker[{:?}]: Special file {:?} -> {:?}", thread::current().id(), from, to);
-                let conflict = config.conflict_for(&from);
-                if to.exists() {
-                    if conflict == Conflict::Abort {
-                        return Err(XcpError::DestinationExists("Destination file exists and --no-clobber is set.", to).into());
-                    }
-                    if conflict == Conflict::Backup {
-                        backup_existing(&to, conflict, config)?;
-                    } else {
-                        remove_file(&to)?;
-                    }
+                if let Err(e) = copy_special(&from, &to, config) {
+                    failures.go_on(&from, e, &updates)?;
                 }
-                copy_node(&from, &to)?;
             }
 
         }

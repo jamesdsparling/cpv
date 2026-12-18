@@ -222,6 +222,17 @@ pub struct Config {
     /// of the same size and mtime) is then never a conflict, as the
     /// interrupted run may have made it. Default is `None`.
     pub resume_paths: Option<Arc<HashSet<PathBuf>>>,
+
+    /// Keep going after a per-file error. Each file that cannot be
+    /// copied (or linked, or created) is reported once as a
+    /// [StatusUpdate::Error](crate::feedback::StatusUpdate::Error)
+    /// naming its source path, its partial destination is removed and
+    /// the remaining files are copied. The copy then returns
+    /// [XcpError::FilesFailed] with the number of failed files, or
+    /// `Ok` if none failed. A cancel, [Conflict::Abort] and errors
+    /// outside a single file (walking the tree) still stop the copy.
+    /// Default is `false`: the first error stops the copy.
+    pub keep_going: bool,
 }
 
 impl Config {
@@ -264,6 +275,7 @@ impl Default for Config {
             reflink: Reflink::Auto,
             backup: Backup::None,
             resume_paths: None,
+            keep_going: false,
         }
     }
 }

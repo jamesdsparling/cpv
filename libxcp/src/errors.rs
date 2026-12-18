@@ -34,6 +34,9 @@ pub enum XcpError {
     #[error("Early shutdown: {0}")]
     EarlyShutdown(&'static str),
 
+    #[error("{0} file(s) could not be copied")]
+    FilesFailed(u64),
+
     #[error("Invalid arguments: {0}")]
     InvalidArguments(String),
 

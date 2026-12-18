@@ -19,7 +19,6 @@
 //! but has a higher overhead.
 
 use std::cmp;
-use std::fs::remove_file;
 use std::ops::Range;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -30,16 +29,15 @@ use std::time::Instant;
 
 use cfg_if::cfg_if;
 use crossbeam_channel as cbc;
-use libfs::copy_node;
 use log::{error, info};
 use blocking_threadpool::{Builder, ThreadPool};
 
-use crate::config::{Config, Conflict};
+use crate::config::Config;
 use crate::control::JobControl;
-use crate::drivers::{collect_join, CopyDriver};
+use crate::drivers::{collect_join, copy_special, CopyDriver, Failures};
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
-use crate::operations::{backup_existing, replace_link_target, CopyHandle, Operation, tree_walker};
+use crate::operations::{replace_link_target, CopyHandle, Operation, tree_walker};
 use libfs::{copy_file_offset, map_extents, merge_extents, probably_sparse};
 
 // ********************************************************************** //
@@ -123,19 +121,34 @@ impl CopyDriver for Driver {
 
 // ********************************************************************** //
 
-/// The first block error of the job, shared by the blocks on the pool;
-/// the dispatcher fails the copy with it once the pool has finished.
-type BlockFailure = Arc<Mutex<Option<String>>>;
+/// The block errors of the job, shared by the blocks on the pool. In
+/// keep-going mode each failed file is counted in `files`; otherwise
+/// the first error is kept in `first` and the dispatcher fails the copy
+/// with it once the pool has finished.
+struct Failure {
+    first: Mutex<Option<String>>,
+    files: Failures,
+}
+
+type BlockFailure = Arc<Failure>;
+
+fn new_failure(config: &Config) -> BlockFailure {
+    Arc::new(Failure { first: Mutex::new(None), files: Failures::new(config) })
+}
 
 fn record_failure(failure: &BlockFailure, msg: String) {
-    let mut f = failure.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = failure.first.lock().unwrap_or_else(|e| e.into_inner());
     if f.is_none() {
         *f = Some(msg);
     }
 }
 
+fn has_failure(failure: &BlockFailure) -> bool {
+    failure.first.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
 fn take_failure(failure: &BlockFailure) -> Option<String> {
-    failure.lock().unwrap_or_else(|e| e.into_inner()).take()
+    failure.first.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// Sends `FileEnd` when dropped, unless the copy was aborted.
@@ -171,6 +184,8 @@ impl Drop for FileEndOnDrop {
 struct BlockFile {
     handle: CopyHandle,
     end: FileEndOnDrop,
+    /// A block of this file failed and its error was reported.
+    failed: AtomicBool,
 }
 
 impl BlockFile {
@@ -191,12 +206,16 @@ impl BlockFile {
             stats: stats.clone(),
             aborted: AtomicBool::new(false),
         };
-        Ok(Self { handle, end })
+        Ok(Self { handle, end, failed: AtomicBool::new(false) })
     }
 
     fn abort(&self) {
         self.handle.abort();
         self.end.aborted.store(true, Ordering::Relaxed);
+    }
+
+    fn aborted(&self) -> bool {
+        self.end.aborted.load(Ordering::Relaxed)
     }
 
     fn check_control(&self) -> Result<()> {
@@ -232,6 +251,10 @@ fn queue_file_range(
             if harc.check_control().is_err() {
                 return;
             }
+            // Another block of this file failed: it is removed anyway.
+            if harc.aborted() {
+                return;
+            }
             let copy_result = copy_file_offset(&harc.handle.infd, &harc.handle.outfd, bytes, off as i64);
             let stat_result = match copy_result {
                 Ok(bytes) => {
@@ -240,11 +263,18 @@ fn queue_file_range(
                 Err(e) => {
                     // A failed block leaves the file incomplete: mark it
                     // aborted so the last drop removes it, and record the
-                    // error so the dispatcher fails the copy.
-                    error!("Error copying: aborting.");
+                    // error once per file: counted in keep-going mode,
+                    // otherwise kept so the dispatcher fails the copy.
                     harc.abort();
-                    record_failure(&fail, e.to_string());
-                    stat_tx.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))
+                    if harc.failed.swap(true, Ordering::Relaxed) {
+                        Ok(())
+                    } else if fail.files.keep_going() {
+                        fail.files.record(&harc.end.path, &e, &stat_tx)
+                    } else {
+                        error!("Error copying: aborting.");
+                        record_failure(&fail, e.to_string());
+                        stat_tx.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))
+                    }
                 }
             };
             if let Err(e) = stat_result {
@@ -349,7 +379,7 @@ fn dispatch_worker(
         // calculate it from ulimits.
         .queue_len(128)
         .build();
-    let failure: BlockFailure = Arc::new(Mutex::new(None));
+    let failure = new_failure(&config);
     for op in file_q {
         if let Err(e) = control.check() {
             // Let the queued blocks see the cancel and remove their
@@ -360,7 +390,7 @@ fn dispatch_worker(
         // A failed block fails the copy, as in parfile: copy nothing
         // more. Keep draining the queue so the walker ends cleanly and
         // the block's error is the one reported.
-        if failure.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        if has_failure(&failure) {
             continue;
         }
         match op {
@@ -370,18 +400,31 @@ fn dispatch_worker(
                 stats.send(StatusUpdate::FileStart { path: from.clone(), size })?;
                 let r = queue_file_blocks(&from, &to, size, &copy_pool, stats, &config, &control, &failure);
                 if let Err(e) = r {
-                    stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
-                    error!("Dispatcher: Error copying {from:?} -> {to:?}.");
-                    return Err(e)
+                    if !failure.files.keep_going() {
+                        stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
+                        error!("Dispatcher: Error copying {from:?} -> {to:?}.");
+                        return Err(e)
+                    }
+                    if let Err(e) = failure.files.go_on(&from, e, stats) {
+                        copy_pool.join();
+                        return Err(e);
+                    }
                 }
             }
 
             // Inline the following operations as the should be near-instant.
             Operation::Link(from, to) => {
                 info!("Dispatch[{:?}]: Symlink {:?} -> {:?}", thread::current().id(), from, to);
-                replace_link_target(&to, &config)?;
+                if let Err(e) = replace_link_target(&to, &config) {
+                    failure.files.go_on(&from, e, stats)?;
+                    continue;
+                }
                 let r = symlink(&from, &to);
                 if let Err(e) = r {
+                    if failure.files.keep_going() {
+                        failure.files.record(&from, &e, stats)?;
+                        continue;
+                    }
                     stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
                     error!("Error symlinking: {from:?} -> {to:?}; aborting.");
                     return Err(e.into())
@@ -390,18 +433,9 @@ fn dispatch_worker(
 
             Operation::Special(from, to) => {
                 info!("Dispatch[{:?}]: Special file {:?} -> {:?}", thread::current().id(), from, to);
-                let conflict = config.conflict_for(&from);
-                if to.exists() {
-                    if conflict == Conflict::Abort {
-                        return Err(XcpError::DestinationExists("Destination file exists and --no-clobber is set.", to).into());
-                    }
-                    if conflict == Conflict::Backup {
-                        backup_existing(&to, conflict, &config)?;
-                    } else {
-                        remove_file(&to)?;
-                    }
+                if let Err(e) = copy_special(&from, &to, &config) {
+                    failure.files.go_on(&from, e, stats)?;
                 }
-                copy_node(&from, &to)?;
             }
         }
     }
@@ -419,7 +453,7 @@ fn dispatch_worker(
         return Err(XcpError::CopyError(msg).into());
     }
 
-    Ok(())
+    failure.files.result()
 }
 
 #[cfg(test)]
@@ -473,7 +507,7 @@ mod tests {
         let pool = Builder::new().num_threads(1).build();
         let ends = Arc::new(Ends::default());
         let updates: Arc<dyn StatusUpdater> = ends.clone();
-        let failure: BlockFailure = Arc::new(Mutex::new(None));
+        let failure = new_failure(&config);
         {
             let harc = Arc::new(BlockFile::new(&src, &dest, 100, &config, &control, &updates)?);
             queue_file_range(&harc, 0..8192, &pool, &updates, &failure)?;
@@ -483,6 +517,48 @@ mod tests {
         assert!(take_failure(&failure).is_some());
         assert!(!dest.exists());
         assert!(ends.take().is_empty(), "a failed file has no FileEnd");
+        Ok(())
+    }
+
+    /// Keeps the `Error` updates.
+    #[derive(Default)]
+    struct Errors(Mutex<Vec<String>>);
+
+    impl StatusUpdater for Errors {
+        fn send(&self, update: StatusUpdate) -> Result<()> {
+            if let StatusUpdate::Error(e) = update {
+                self.0.lock().unwrap().push(e.to_string());
+            }
+            Ok(())
+        }
+    }
+
+    // In keep-going mode a file whose blocks fail is reported once,
+    // counted once and removed, and no first error stops the copy.
+    #[test]
+    fn keep_going_reports_failed_file_once() -> Result<()> {
+        let dir = TempDir::new()?;
+        let src = dir.path().join("short");
+        let dest = dir.path().join("copy");
+        fs::write(&src, vec![0x5au8; 100])?;
+
+        let config = Arc::new(Config { workers: 1, block_size: 4096, keep_going: true, ..Config::default() });
+        let control = JobControl::new();
+        let pool = Builder::new().num_threads(1).build();
+        let errors = Arc::new(Errors::default());
+        let updates: Arc<dyn StatusUpdater> = errors.clone();
+        let failure = new_failure(&config);
+        {
+            let harc = Arc::new(BlockFile::new(&src, &dest, 100, &config, &control, &updates)?);
+            queue_file_range(&harc, 0..4 * 4096, &pool, &updates, &failure)?;
+        }
+        pool.join();
+
+        assert!(!has_failure(&failure));
+        let r = failure.files.result();
+        assert!(matches!(r.unwrap_err().downcast_ref::<XcpError>(), Some(XcpError::FilesFailed(1))));
+        assert_eq!(errors.0.lock().unwrap().len(), 1);
+        assert!(!dest.exists());
         Ok(())
     }
 
@@ -527,7 +603,7 @@ mod tests {
         let pool = Builder::new().num_threads(1).build();
         let ends = Arc::new(Ends::default());
         let updates: Arc<dyn StatusUpdater> = ends.clone();
-        let failure: BlockFailure = Arc::new(Mutex::new(None));
+        let failure = new_failure(&config);
         {
             let harc = Arc::new(BlockFile::new(&src, &dest, 8192, &config, &control, &updates)?);
             control.cancel();
