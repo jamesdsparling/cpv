@@ -553,9 +553,13 @@ fn run_job(job: &Arc<Job>, control: JobControl) -> JobState {
         let dest = spec.dest.clone();
         let stats: Arc<dyn StatusUpdater> = Arc::new(Forward(tx));
         let mode = spec.mode;
+        let verify = match spec.options.verify {
+            cpv_proto::job::Verify::Size => Verify::Size,
+            cpv_proto::job::Verify::Contents => Verify::Contents,
+        };
         thread::spawn(move || match mode {
             Mode::Copy => driver.copy_with_control(sources, &dest, stats, control),
-            Mode::Move => move_with_control(&*driver, &config, sources, &dest, stats, control, Verify::Size),
+            Mode::Move => move_with_control(&*driver, &config, sources, &dest, stats, control, verify),
         })
     };
 

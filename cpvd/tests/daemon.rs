@@ -737,7 +737,9 @@ fn move_across_devices_copies_then_deletes_the_sources() {
     let d = Daemon::spawn(tmp.path(), &[]);
     let mut c = d.client();
 
-    let id = c.start(move_spec(&[&src, &file], other.path()));
+    let mut sp = move_spec(&[&src, &file], other.path());
+    sp.options.verify = cpv_proto::job::Verify::Contents;
+    let id = c.start(sp);
     let events = c.subscribe(&id, 0);
     assert_eq!(states(&events).last(), Some(&JobState::Completed));
     assert_tree_moved(&src, &other.path().join("src"));
@@ -746,7 +748,9 @@ fn move_across_devices_copies_then_deletes_the_sources() {
     // Copied file by file.
     let ends = events.iter().filter(|e| matches!(e.kind, EventKind::FileEnd { .. })).count();
     assert_eq!(ends, 4);
-    assert_eq!(c.summary(&id).bytes_done, TREE_BYTES + 6);
+    let s = c.summary(&id);
+    assert_eq!(s.bytes_done, TREE_BYTES + 6);
+    assert_eq!(s.spec.options.verify, cpv_proto::job::Verify::Contents);
 }
 
 #[test]

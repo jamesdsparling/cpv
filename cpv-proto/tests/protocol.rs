@@ -2,6 +2,7 @@
 //! back to the same JSON.
 
 use cpv_proto::*;
+use cpv_proto::job::Verify;
 use serde_json::Value;
 
 fn same_json(a: &str, b: &str) {
@@ -83,6 +84,18 @@ fn every_conflict_value_decodes() {
         let o: Options = serde_json::from_str(&format!(r#"{{"conflict":"{s}"}}"#)).unwrap();
         assert_eq!(o.conflict, c);
     }
+}
+
+#[test]
+fn verify_defaults_to_size_and_is_written_only_when_set() {
+    let o: Options = serde_json::from_str("{}").unwrap();
+    assert_eq!(o.verify, Verify::Size);
+    assert!(!serde_json::to_string(&o).unwrap().contains("verify"));
+    let o: Options = serde_json::from_str(r#"{"verify":"contents"}"#).unwrap();
+    assert_eq!(o.verify, Verify::Contents);
+    same_json(&serde_json::to_string(&o).unwrap(),
+        r#"{"conflict":"skip","reflink":"auto","fsync":false,"driver":"parfile","verify":"contents"}"#);
+    assert!(serde_json::from_str::<Options>(r#"{"verify":"checksum"}"#).is_err());
 }
 
 #[test]

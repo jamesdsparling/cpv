@@ -123,6 +123,23 @@ pub enum Driver {
     ParBlock,
 }
 
+/// How a move checks each copied file before deleting its source (move jobs only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verify {
+    /// The copy has the source's type and size (the same link text for a symlink).
+    #[default]
+    Size,
+    /// As `size`, and both files are read again and compared byte for byte.
+    Contents,
+}
+
+impl Verify {
+    fn is_default(&self) -> bool {
+        *self == Verify::default()
+    }
+}
+
 /// Copy options of a job. Missing fields take their defaults.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -131,6 +148,9 @@ pub struct Options {
     pub reflink: Reflink,
     pub fsync: bool,
     pub driver: Driver,
+    /// Left out when it is the default, so copy jobs read as before.
+    #[serde(skip_serializing_if = "Verify::is_default")]
+    pub verify: Verify,
 }
 
 /// What a job does: the body of a `start` request, repeated in the job's first event and in

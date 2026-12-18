@@ -239,6 +239,10 @@ pub struct StartArgs {
     #[arg(long = "move")]
     pub move_: bool,
 
+    /// With --move: how each copied file is checked before its source is deleted.
+    #[arg(long, value_enum, default_value = "size", requires = "move_")]
+    pub verify: VerifyArg,
+
     /// What to do when a destination file exists.
     #[arg(long, value_enum, default_value = "skip")]
     pub conflict: ConflictArg,
@@ -295,6 +299,15 @@ pub enum ReflinkArg {
     Auto,
     Always,
     Never,
+}
+
+/// `start --verify`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum VerifyArg {
+    /// Same type and size (the default).
+    Size,
+    /// Also read both files again and compare them byte for byte.
+    Contents,
 }
 
 /// `start --driver`.

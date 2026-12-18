@@ -20,11 +20,12 @@ use cpv_proto::{
     Conflict, Driver, EventKind, Incoming, JobId, JobSpec, JobState, JobSummary, Mode, Op,
     Options, Reflink, Reply, Request,
 };
+use cpv_proto::job::Verify;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use indicatif::{HumanBytes, HumanDuration};
 use libxcp::errors::Result;
 
-use crate::options::{Command, ConflictArg, ConnArgs, DriverArg, Opts, ReflinkArg, StartArgs};
+use crate::options::{Command, ConflictArg, ConnArgs, DriverArg, Opts, ReflinkArg, StartArgs, VerifyArg};
 use crate::progress::{self, Event, View};
 
 /// Runs a daemon subcommand.
@@ -189,6 +190,10 @@ fn start_spec(args: &StartArgs) -> Result<JobSpec> {
         driver: match args.driver {
             DriverArg::Parfile => Driver::ParFile,
             DriverArg::Parblock => Driver::ParBlock,
+        },
+        verify: match args.verify {
+            VerifyArg::Size => Verify::Size,
+            VerifyArg::Contents => Verify::Contents,
         },
     };
     Ok(JobSpec {
@@ -884,7 +889,16 @@ mod tests {
         ])
         .unwrap();
         let Some(Command::Start(args)) = &mv.command else { panic!("{mv:?}") };
-        assert_eq!(start_spec(args).unwrap().mode, Mode::Move);
+        let spec = start_spec(args).unwrap();
+        assert_eq!((spec.mode, spec.options.verify), (Mode::Move, Verify::Size));
+        let mv = Opts::try_parse_from([
+            "xcp".as_ref(), "start".as_ref(), "--move".as_ref(), "--verify".as_ref(), "contents".as_ref(),
+            p("a").as_os_str(), p("new").as_os_str(),
+        ])
+        .unwrap();
+        let Some(Command::Start(args)) = &mv.command else { panic!("{mv:?}") };
+        assert_eq!(start_spec(args).unwrap().options.verify, Verify::Contents);
+        assert!(Opts::try_parse_from(["xcp", "start", "--verify", "contents", "a", "b"]).is_err());
 
         let missing = Opts::try_parse_from(["xcp", "start", "/nonexistent/x", "/tmp"]).unwrap();
         let Some(Command::Start(args)) = &missing.command else { panic!() };
