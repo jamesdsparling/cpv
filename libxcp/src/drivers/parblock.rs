@@ -149,7 +149,10 @@ fn queue_file_range(
                     stat_tx.send(StatusUpdate::Copied(bytes as u64))
                 }
                 Err(e) => {
+                    // A failed block leaves the file incomplete: mark it
+                    // aborted so the last drop removes it.
                     error!("Error copying: aborting.");
+                    harc.abort();
                     stat_tx.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))
                 }
             };
@@ -171,23 +174,35 @@ fn queue_file_blocks(
     config: &Arc<Config>,
     control: &JobControl,
 ) -> Result<u64> {
-    let handle = CopyHandle::new(source, dest, config, control)?;
-    let len = handle.metadata.len();
+    // Put the open files in an Arc, which we drop once work has been
+    // queued. This will keep the files open until all work has been
+    // consumed, then close them. (This may be overkill; opening the
+    // files in the workers would also be valid.)
+    let harc = Arc::new(CopyHandle::new(source, dest, config, control)?);
+    let r = queue_handle_blocks(&harc, pool, status_channel);
+    if r.is_err() {
+        // Nothing (or not all) was queued: the last drop removes the
+        // destination instead of finalising it.
+        harc.abort();
+    }
+    r
+}
 
-    if handle.try_reflink()? {
+fn queue_handle_blocks(
+    harc: &Arc<CopyHandle>,
+    pool: &ThreadPool,
+    status_channel: &Arc<dyn StatusUpdater>,
+) -> Result<u64> {
+    let len = harc.metadata.len();
+
+    if harc.try_reflink()? {
         info!("Reflinked, skipping rest of copy");
         status_channel.send(StatusUpdate::Copied(len))?;
         return Ok(len);
     }
 
-    // Put the open files in an Arc, which we drop once work has been
-    // queued. This will keep the files open until all work has been
-    // consumed, then close them. (This may be overkill; opening the
-    // files in the workers would also be valid.)
-    let harc = Arc::new(handle);
-
     let queue_whole_file = || {
-        queue_file_range(&harc, 0..len, pool, status_channel)
+        queue_file_range(harc, 0..len, pool, status_channel)
     };
 
     if probably_sparse(&harc.infd)? {
@@ -195,7 +210,7 @@ fn queue_file_blocks(
             let sparse_map = merge_extents(extents)?;
             let mut queued = 0;
             for ext in sparse_map {
-                queued += queue_file_range(&harc, ext.into(), pool, status_channel)?;
+                queued += queue_file_range(harc, ext.into(), pool, status_channel)?;
             }
             // The holes are not copied; count them as done.
             if len > queued {

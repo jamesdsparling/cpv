@@ -44,8 +44,8 @@ pub struct CopyHandle {
     pub to: PathBuf,
     pub control: JobControl,
     /// Set when the copy stopped before all bytes were written
-    /// (cancelled); the destination is then removed instead of
-    /// finalised on drop.
+    /// (cancelled or failed); the destination is then removed instead
+    /// of finalised on drop, so it never carries the source's mtime.
     aborted: AtomicBool,
 }
 
@@ -57,7 +57,12 @@ impl CopyHandle {
         backup_existing(to, config.conflict_for(from), config)?;
 
         let outfd = create_dest(to)?;
-        allocate_file(&outfd, metadata.len())?;
+        if let Err(e) = allocate_file(&outfd, metadata.len()) {
+            if let Err(re) = remove_file(to) {
+                error!("Error removing partial file {to:?}: {re}");
+            }
+            return Err(e.into());
+        }
 
         let handle = CopyHandle {
             infd,
@@ -142,7 +147,17 @@ impl CopyHandle {
         }
     }
 
+    /// Copy the whole file; on any error the copy is marked aborted, so
+    /// drop removes the destination instead of finalising it.
     pub fn copy_file(&self, updates: &Arc<dyn StatusUpdater>) -> Result<u64> {
+        let r = self.copy_contents(updates);
+        if r.is_err() {
+            self.abort();
+        }
+        r
+    }
+
+    fn copy_contents(&self, updates: &Arc<dyn StatusUpdater>) -> Result<u64> {
         if self.try_reflink()? {
             let len = self.metadata.len();
             updates.send(StatusUpdate::Copied(len))?;
@@ -178,7 +193,7 @@ impl CopyHandle {
 impl Drop for CopyHandle {
     fn drop(&mut self) {
         if self.aborted.load(Ordering::Relaxed) {
-            info!("Copy of {:?} stopped; removing partial file", self.to);
+            info!("Copy of {:?} stopped or failed; removing partial file", self.to);
             if let Err(e) = remove_file(&self.to) {
                 error!("Error removing partial file {:?}: {}", self.to, e);
             }
