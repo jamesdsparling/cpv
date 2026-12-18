@@ -156,9 +156,14 @@ running/paused at daemon stop or crash -> interrupted
   error count, or `failed` if it could not go on at all (destination missing, disk full).
 - **Daemon restart**: queued jobs stay queued and start again. Jobs that were running or paused
   become `interrupted` (the history says how far they got). `cpv resume ID` on an interrupted job
-  starts it again with `conflict=skip-identical` (same size and mtime as the source), so finished
-  files are not copied twice and the partial file is redone. The partial file itself is detected
-  because the daemon writes `file_start` before opening it.
+  starts it again with its own conflict policy, except for the files its earlier runs started (their
+  `file_start` events, written before the file is opened): those are handled with `skip-identical`
+  (same size and mtime as the source), so finished files are not copied twice and the partial file
+  is redone. A target identical to its source (a directory, the same symlink, a file of the same size
+  and mtime) is not a conflict on resume either, as the interrupted run may have made it; so a resumed
+  `abort` job does not stop at its own directories. Small gap: with `backup`, `file_start` comes just
+  before the existing file is moved aside, so a crash between the two leaves that file to be
+  overwritten on resume.
 - **Cancel** stops the workers at the next block and removes the partially written current file(s);
   files already finished stay. For a move, sources are deleted only after the whole copy succeeded
   (below), so a cancelled move never loses data.
@@ -281,6 +286,7 @@ alongside E) can run in parallel. New crates are registered in the root `Cargo.t
    change in `/etc/nixos` himself.
 3. Transport: a unix socket with JSON lines, not D-Bus.
 4. Default conflict policy for jobs started from Nautilus (and `cpv start` without `--conflict`):
-   `skip`, which is non-destructive. Resuming an interrupted job uses `skip-identical`. An
-   interactive "ask" per conflict is not planned.
+   `skip`, which is non-destructive. Resuming an interrupted job keeps the job's policy and uses
+   `skip-identical` only for the files the job itself started (#17). An interactive "ask" per
+   conflict is not planned.
 5. History lives in `~/.cache/cpv/`, which is already persisted.

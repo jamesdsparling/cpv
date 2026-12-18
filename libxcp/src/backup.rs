@@ -25,12 +25,12 @@ pub(crate) fn get_backup_path(file: &Path) -> Result<PathBuf> {
     Ok(backup)
 }
 
-pub(crate) fn needs_backup(file: &Path, conf: &Config) -> Result<bool> {
+pub(crate) fn needs_backup(file: &Path, conflict: Conflict, conf: &Config) -> Result<bool> {
     // Not file.exists(): that follows a symlink, and a link whose target
     // is missing (or not copied yet) must still be backed up. A
     // directory is merged into.
     let exists = file.symlink_metadata().is_ok_and(|m| !m.is_dir());
-    if conf.conflict == Conflict::Backup {
+    if conflict == Conflict::Backup {
         return Ok(exists);
     }
     let need = match conf.backup {

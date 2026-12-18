@@ -216,6 +216,7 @@ impl From<&Opts> for Config {
             fsync: opts.fsync,
             reflink: opts.reflink,
             backup: opts.backup,
+            resume_paths: None,
         }
     }
 }

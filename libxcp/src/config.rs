@@ -16,7 +16,10 @@
 
 //! Driver configuration support.
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::result;
+use std::sync::Arc;
 use std::str::FromStr;
 
 use crate::errors::XcpError;
@@ -210,9 +213,32 @@ pub struct Config {
     /// semantics of `cp` numbered backups
     /// (e.g. `file.txt.~123~`). Default is `None`.
     pub backup: Backup,
+
+    /// Resuming an interrupted run: the source files that run had
+    /// started copying. Those are handled with
+    /// [Conflict::SkipIdentical] (finished ones skipped, a partial
+    /// one copied again); every other path keeps `conflict`. A target
+    /// identical to its source (a directory, the same symlink, a file
+    /// of the same size and mtime) is then never a conflict, as the
+    /// interrupted run may have made it. Default is `None`.
+    pub resume_paths: Option<Arc<HashSet<PathBuf>>>,
 }
 
 impl Config {
+    /// The conflict policy for the source path `from`: see
+    /// [Config::resume_paths].
+    pub fn conflict_for(&self, from: &Path) -> Conflict {
+        match &self.resume_paths {
+            Some(paths) if paths.contains(from) => Conflict::SkipIdentical,
+            _ => self.conflict,
+        }
+    }
+
+    /// Whether this run resumes an interrupted one.
+    pub(crate) fn resuming(&self) -> bool {
+        self.resume_paths.is_some()
+    }
+
     pub(crate) fn num_workers(&self) -> usize {
         if self.workers == 0 {
             num_cpus::get()
@@ -237,6 +263,7 @@ impl Default for Config {
             fsync: false,
             reflink: Reflink::Auto,
             backup: Backup::None,
+            resume_paths: None,
         }
     }
 }

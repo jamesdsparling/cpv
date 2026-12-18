@@ -5,15 +5,15 @@
 //! registers under the same lock (after flushing the history) sees each event exactly once,
 //! from the file or from its channel.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cpv_proto::history::HistoryWriter;
+use cpv_proto::history::{HistoryReader, HistoryWriter};
 use cpv_proto::{Conflict, Driver, Event, EventKind, JobId, JobSpec, JobState, JobSummary, Reflink};
 use crossbeam_channel as cbc;
 use libxcp::config::{Config, Conflict as XcpConflict};
@@ -140,12 +140,11 @@ impl Job {
         Ok(())
     }
 
-    /// `resume` of an interrupted job: queue it again with `conflict=skip-identical`, so files
-    /// finished before the interruption are not copied twice and the partial one is redone.
+    /// `resume` of an interrupted job: queue it again. Its run then handles the files the
+    /// interrupted run started with `skip-identical` (see [`resume_paths`]).
     pub fn requeue_interrupted(&self) -> io::Result<()> {
         self.reopen()?;
         let mut inner = self.lock();
-        inner.summary.spec.options.conflict = Conflict::SkipIdentical;
         inner.summary.ended = None;
         self.set_state_locked(&mut inner, JobState::Queued);
         Ok(())
@@ -390,6 +389,29 @@ pub fn xcp_config(opts: &cpv_proto::Options) -> Result<Config, String> {
     Ok(config)
 }
 
+/// For a job that was interrupted before: the source files its earlier runs started
+/// (`file_start`), which a resumed run handles with `skip-identical` (finished ones skipped,
+/// the partial one copied again) while every other path keeps the job's policy. `None` for a
+/// first run.
+fn resume_paths(dir: &Path) -> io::Result<Option<HashSet<PathBuf>>> {
+    let mut interrupted = false;
+    let mut paths = HashSet::new();
+    for ev in HistoryReader::open(dir)? {
+        match ev {
+            Ok(ev) => match ev.kind {
+                EventKind::State { state: JobState::Interrupted } => interrupted = true,
+                EventKind::FileStart { path, .. } => {
+                    paths.insert(path);
+                }
+                _ => {}
+            },
+            // As history_tail: count up to the last good line.
+            Err(_) => break,
+        }
+    }
+    Ok(interrupted.then_some(paths))
+}
+
 fn xcp_driver(driver: Driver) -> Drivers {
     match driver {
         Driver::ParFile => Drivers::ParFile,
@@ -452,7 +474,12 @@ fn run_job(job: &Arc<Job>, control: JobControl) -> JobState {
         return JobState::Cancelled;
     }
 
+    let resume = resume_paths(&job.dir).map_err(|e| format!("cannot read history: {e}"));
     let driver = xcp_config(&spec.options)
+        .and_then(|mut c| {
+            c.resume_paths = resume?.map(Arc::new);
+            Ok(c)
+        })
         .map(Arc::new)
         .and_then(|c| load_driver(xcp_driver(spec.options.driver), &c).map_err(|e| e.to_string()));
     let driver = match driver {

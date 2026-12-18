@@ -261,12 +261,13 @@ fn dispatch_worker(
 
             Operation::Special(from, to) => {
                 info!("Dispatch[{:?}]: Special file {:?} -> {:?}", thread::current().id(), from, to);
+                let conflict = config.conflict_for(&from);
                 if to.exists() {
-                    if config.conflict == Conflict::Abort {
+                    if conflict == Conflict::Abort {
                         return Err(XcpError::DestinationExists("Destination file exists and --no-clobber is set.", to).into());
                     }
-                    if config.conflict == Conflict::Backup {
-                        backup_existing(&to, &config)?;
+                    if conflict == Conflict::Backup {
+                        backup_existing(&to, conflict, &config)?;
                     } else {
                         remove_file(&to)?;
                     }

@@ -298,3 +298,75 @@ fn abort_stops_at_first_existing() {
         assert_eq!(fs::read_to_string(t.out.join("a")).unwrap(), "old a");
     }
 }
+
+/// Resume after an interrupted run that had started `src/c` and left
+/// it partial: `resume_paths` names it, so it is copied again, while
+/// every other path keeps `conflict`.
+fn resume(drv: Drivers, conflict: Conflict, t: &Tree) -> (Result<()>, Vec<StatusUpdate>) {
+    fs::write(t.out.join("c"), "only").unwrap();
+    let paths = [t.src.join("c")].into_iter().collect();
+    let config = Config { conflict, resume_paths: Some(Arc::new(paths)), ..Config::default() };
+    run_with(drv, config, &t.src, &t.dest)
+}
+
+#[test]
+fn conflict_for_resumed_paths() {
+    let config = Config {
+        conflict: Conflict::Skip,
+        resume_paths: Some(Arc::new([PathBuf::from("/s/c")].into_iter().collect())),
+        ..Config::default()
+    };
+    assert_eq!(config.conflict_for(Path::new("/s/c")), Conflict::SkipIdentical);
+    assert_eq!(config.conflict_for(Path::new("/s/a")), Conflict::Skip);
+    assert_eq!(Config::default().conflict_for(Path::new("/s/c")), Conflict::Overwrite);
+}
+
+#[test]
+fn resume_of_skip_keeps_differing_existing_file() {
+    for drv in drivers() {
+        let t = tree();
+        let (r, events) = resume(drv, Conflict::Skip, &t);
+        r.unwrap();
+        assert_eq!(fs::read_to_string(t.out.join("a")).unwrap(), "old a");
+        assert_eq!(fs::read_to_string(t.out.join("c")).unwrap(), "only in source");
+        assert_eq!(skipped(&events), [
+            (t.src.join("a"), SkipReason::Exists),
+            (t.src.join("b"), SkipReason::Identical),
+        ]);
+    }
+}
+
+#[test]
+fn resume_of_backup_still_backs_up() {
+    for drv in drivers() {
+        let t = tree();
+        let (r, _) = resume(drv, Conflict::Backup, &t);
+        r.unwrap();
+        assert_eq!(fs::read_to_string(t.out.join("a")).unwrap(), "new a");
+        assert_eq!(fs::read_to_string(t.out.join("a.~1~")).unwrap(), "old a");
+        assert_eq!(fs::read_to_string(t.out.join("c")).unwrap(), "only in source");
+        // The partial file was the job's own: no backup of it.
+        assert!(!t.out.join("c.~1~").exists());
+    }
+}
+
+#[test]
+fn resume_of_abort_merges_its_own_dirs_and_completes_partial() {
+    for drv in drivers() {
+        let t = tree();
+        // Before the job only `b` (identical) was there; the
+        // interrupted run made `dest/src` and part of `c`.
+        fs::remove_file(t.out.join("a")).unwrap();
+        let (r, events) = resume(drv, Conflict::Abort, &t);
+        r.unwrap();
+        assert_eq!(fs::read_to_string(t.out.join("a")).unwrap(), "new a");
+        assert_eq!(fs::read_to_string(t.out.join("c")).unwrap(), "only in source");
+        assert_eq!(skipped(&events), [(t.src.join("b"), SkipReason::Identical)]);
+
+        // A differing file the job did not write still aborts.
+        let t = tree();
+        let (r, _) = resume(drv, Conflict::Abort, &t);
+        assert!(r.is_err());
+        assert_eq!(fs::read_to_string(t.out.join("a")).unwrap(), "old a");
+    }
+}

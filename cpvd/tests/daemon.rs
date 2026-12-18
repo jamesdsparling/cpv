@@ -431,29 +431,43 @@ fn crash_interrupts_running_jobs_and_keeps_the_queue() {
 }
 
 #[test]
-fn resume_of_an_interrupted_job_requeues_it_skipping_identical_files() {
+fn resume_of_an_interrupted_job_keeps_its_policy_but_redoes_its_partial_file() {
     let tmp = TempDir::new().unwrap();
     let src = source_tree(tmp.path(), "src");
     let dest = tmp.path().join("dest");
     // A file the interrupted run had finished: same size and mtime as its source.
-    fs::create_dir_all(dest.join("src")).unwrap();
+    fs::create_dir_all(dest.join("src/sub")).unwrap();
     fs::copy(src.join("a.txt"), dest.join("src/a.txt")).unwrap();
     let mtime = fs::metadata(src.join("a.txt")).unwrap().modified().unwrap();
     fs::File::options().write(true).open(dest.join("src/a.txt")).unwrap().set_modified(mtime).unwrap();
+    // A differing file that was there before the job: `skip` keeps it.
+    fs::write(dest.join("src/sub/b.txt"), b"older!").unwrap();
     let d = Daemon::spawn(tmp.path(), &["--start-paused"]);
     let mut c = d.client();
-    let a = c.start(spec(&[&src], &dest));
+    let mut sp = spec(&[&src], &dest);
+    sp.options.conflict = Conflict::Skip;
+    let a = c.start(sp);
     c.wait_state(&a, JobState::Paused);
     drop(c);
     d.kill();
+
+    // The interrupted run had started big.bin and left it partial: add its `file_start`.
+    let history = history_events(tmp.path(), &a);
+    let (n, last_t) = (history.len(), history.last().unwrap()["t"].as_u64().unwrap());
+    let big = src.join("big.bin");
+    let line = serde_json::json!({"v": 1, "seq": n, "t": last_t, "ev": "file_start", "path": big, "size": 17});
+    let mut f = fs::File::options().append(true).open(job_dir(tmp.path(), &a).join("events.jsonl")).unwrap();
+    writeln!(f, "{line}").unwrap();
+    fs::write(dest.join("src/big.bin"), b"partial").unwrap();
 
     let d = Daemon::spawn(tmp.path(), &[]);
     let mut c = d.client();
     c.wait_state(&a, JobState::Interrupted);
     c.ok(Op::Resume { job: a.clone() });
     let s = c.wait_state(&a, JobState::Completed);
-    assert_eq!(s.spec.options.conflict, Conflict::SkipIdentical);
-    assert_eq!(fs::read(dest.join("src/sub/b.txt")).unwrap(), b"world");
+    assert_eq!(s.spec.options.conflict, Conflict::Skip);
+    assert_eq!(fs::read(dest.join("src/sub/b.txt")).unwrap(), b"older!");
+    assert_eq!(fs::read(dest.join("src/big.bin")).unwrap(), fs::read(&big).unwrap());
 
     // One history across both runs: numbering continues, time never goes back.
     let events = c.subscribe(&a, 0);
@@ -479,8 +493,9 @@ fn resume_of_an_interrupted_job_requeues_it_skipping_identical_files() {
             _ => None,
         })
         .collect();
-    assert_eq!(skipped.len(), 1, "{skipped:?}");
-    assert!(skipped[0].0.ends_with("a.txt") && skipped[0].1 == "identical", "{skipped:?}");
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert!(skipped.iter().any(|(p, r)| p.ends_with("a.txt") && *r == "identical"), "{skipped:?}");
+    assert!(skipped.iter().any(|(p, r)| p.ends_with("sub/b.txt") && *r == "exists"), "{skipped:?}");
     assert!(job_dir(tmp.path(), &a).join("events.jsonl.gz").exists());
 }
 
@@ -566,4 +581,13 @@ fn skip_policies_keep_existing_files_and_record_skipped() {
     assert!(v.iter().all(|(_, r)| r == "identical"), "{v:?}");
     assert!(v.iter().all(|(p, _)| !p.ends_with("a.txt")), "{v:?}");
     assert_eq!(fs::read(dest.join("src/a.txt")).unwrap(), b"hello");
+}
+
+/// The events in a job's uncompressed history, as JSON.
+fn history_events(tmp: &Path, id: &JobId) -> Vec<serde_json::Value> {
+    fs::read_to_string(job_dir(tmp, id).join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
 }

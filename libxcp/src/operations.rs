@@ -54,7 +54,7 @@ impl CopyHandle {
         let infd = File::open(from)?;
         let metadata = infd.metadata()?;
 
-        backup_existing(to, config)?;
+        backup_existing(to, config.conflict_for(from), config)?;
 
         let outfd = create_dest(to)?;
         allocate_file(&outfd, metadata.len())?;
@@ -238,7 +238,14 @@ pub fn tree_walker(
                 target_base.clone()
             };
 
-            if config.conflict == Conflict::Abort && target.exists() {
+            if config.resuming() && is_resumed_target(&from, &meta, &target)? {
+                // Made by the interrupted run (or identical anyway).
+                if !meta.is_dir() {
+                    debug!("Skipping {from:?}: {target:?} is identical (resume)");
+                    stats.send(StatusUpdate::Skipped { path: from, reason: SkipReason::Identical })?;
+                    continue;
+                }
+            } else if config.conflict_for(&from) == Conflict::Abort && target.exists() {
                 let msg = "Destination file exists and --no-clobber is set.";
                 stats.send(StatusUpdate::Error(
                     XcpError::DestinationExists(msg, target)))?;
@@ -326,12 +333,24 @@ fn skip_reason(from: &Path, meta: &Metadata, target: &Path, config: &Config) -> 
     let Ok(dmeta) = target.symlink_metadata() else {
         return Ok(None);
     };
-    let reason = match config.conflict {
+    let reason = match config.conflict_for(from) {
         Conflict::Skip => Some(SkipReason::Exists),
         Conflict::SkipIdentical if is_identical(from, meta, target, &dmeta)? => Some(SkipReason::Identical),
         _ => None,
     };
     Ok(reason)
+}
+
+/// On resume, whether `target` is identical to `from`: a directory for
+/// a directory (merged into), else as [is_identical].
+fn is_resumed_target(from: &Path, meta: &Metadata, target: &Path) -> Result<bool> {
+    let Ok(dmeta) = target.symlink_metadata() else {
+        return Ok(false);
+    };
+    if meta.is_dir() {
+        return Ok(dmeta.is_dir());
+    }
+    is_identical(from, meta, target, &dmeta)
 }
 
 /// A cheap identity check for resuming a job: regular files of the same
@@ -351,10 +370,11 @@ fn is_identical(from: &Path, meta: &Metadata, target: &Path, dmeta: &Metadata) -
 }
 
 /// Move an existing destination aside to a numbered backup if the
+/// policy `conflict` (the path's, from [Config::conflict_for]) or the
 /// config asks for one ([Conflict::Backup], or `backup` with
 /// [Conflict::Overwrite]).
-pub(crate) fn backup_existing(to: &Path, config: &Config) -> Result<()> {
-    if needs_backup(to, config)? {
+pub(crate) fn backup_existing(to: &Path, conflict: Conflict, config: &Config) -> Result<()> {
+    if needs_backup(to, conflict, config)? {
         let backup = get_backup_path(to)?;
         info!("Backup: Rename {to:?} to {backup:?}");
         fs::rename(to, backup)?;
@@ -383,11 +403,11 @@ fn create_dest(to: &Path) -> Result<File> {
 /// leaves it (the walker has already refused an existing target).
 pub(crate) fn replace_link_target(to: &Path, config: &Config) -> Result<()> {
     match config.conflict {
-        Conflict::Backup => backup_existing(to, config),
+        Conflict::Backup => backup_existing(to, config.conflict, config),
         Conflict::Abort => Ok(()),
         _ => {
             // Config::backup still applies, as for files.
-            backup_existing(to, config)?;
+            backup_existing(to, config.conflict, config)?;
             if to.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
                 remove_file(to)?;
             }
