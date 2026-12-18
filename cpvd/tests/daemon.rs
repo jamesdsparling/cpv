@@ -277,6 +277,9 @@ fn bad_requests_are_refused() {
     assert!(c.err(Op::Start(spec(&[Path::new("src")], &dest))).contains("not absolute"));
     assert!(c.err(Op::Start(spec(&[&src], Path::new("dest")))).contains("not absolute"));
     assert!(c.err(Op::Start(spec(&[&tmp.path().join("missing")], &dest))).contains("cannot read source"));
+    let mut verified = spec(&[&src], &dest);
+    verified.options.verify = cpv_proto::job::Verify::Contents;
+    assert!(c.err(Op::Start(verified)).contains("move jobs only"));
 
     let unknown = JobId::new(20000101, 1);
     for op in [
@@ -850,6 +853,61 @@ fn resumed_move_skips_sources_the_interrupted_run_moved() {
     c.ok(Op::Resume { job: id.clone() });
     c.wait_state(&id, JobState::Completed);
     assert_tree_moved(&c2, &dest.join("c"));
+}
+
+/// Starts a job of `sp` paused, then kills the daemon once the run has recorded where its
+/// target goes, as a crash mid-run would. Returns the job id and the restarted daemon.
+fn interrupt_once_started(tmp: &Path, sp: JobSpec) -> (JobId, Daemon) {
+    let d = Daemon::spawn(tmp, &["--start-paused"]);
+    let mut c = d.client();
+    let id = c.start(sp);
+    c.wait_state(&id, JobState::Paused);
+    let target = job_dir(tmp, &id).join("target.json");
+    let start = Instant::now();
+    while !target.exists() {
+        assert!(start.elapsed() < TIMEOUT, "{target:?} not written");
+        sleep(Duration::from_millis(10));
+    }
+    drop(c);
+    d.kill();
+    (id, Daemon::spawn(tmp, &[]))
+}
+
+#[test]
+fn resumed_copy_or_move_to_a_new_name_is_not_nested() {
+    for mode in [Mode::Copy, Mode::Move] {
+        let tmp = TempDir::new().unwrap();
+        let src = source_tree(tmp.path(), "src");
+        let new = tmp.path().join("new");
+        let (id, d) = interrupt_once_started(tmp.path(), JobSpec { mode, ..spec(&[&src], &new) });
+        // The interrupted run had created `new` and copied a.txt into it.
+        fs::create_dir_all(&new).unwrap();
+        fs::copy(src.join("a.txt"), new.join("a.txt")).unwrap();
+
+        let mut c = d.client();
+        c.wait_state(&id, JobState::Interrupted);
+        c.ok(Op::Resume { job: id.clone() });
+        let s = c.wait_state(&id, JobState::Completed);
+        assert_eq!(s.errors, 0, "{mode:?}");
+        assert!(!new.join("src").exists(), "{mode:?}: resumed run nested the tree in {new:?}");
+        assert_eq!(fs::read(new.join("sub/b.txt")).unwrap(), b"world", "{mode:?}");
+        assert_eq!(fs::metadata(new.join("big.bin")).unwrap().len(), 3 * 1024 * 1024 + 17, "{mode:?}");
+        if mode == Mode::Move {
+            assert_tree_moved(&src, &new);
+        }
+    }
+
+    // Into an existing directory the source still goes inside it on resume.
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let (id, d) = interrupt_once_started(tmp.path(), spec(&[&src], &dest));
+    let mut c = d.client();
+    c.wait_state(&id, JobState::Interrupted);
+    c.ok(Op::Resume { job: id.clone() });
+    c.wait_state(&id, JobState::Completed);
+    assert_eq!(fs::read(dest.join("src/sub/b.txt")).unwrap(), b"world");
 }
 
 #[test]

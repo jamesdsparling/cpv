@@ -24,7 +24,7 @@ use libxcp::mover::move_with_control;
 use libxcp::feedback::{SkipReason, StatusUpdate, StatusUpdater};
 use log::{error, info, warn};
 
-use crate::store::{Store, history_tail};
+use crate::store::{Store, TARGET_FILE, Target, history_tail};
 use crate::time;
 
 /// How often a `progress` event is written while bytes move: the graph's `SAMPLE_INTERVAL`.
@@ -452,6 +452,23 @@ fn resume_paths(dir: &Path) -> io::Result<Option<HashSet<PathBuf>>> {
     Ok(interrupted.then_some(paths))
 }
 
+/// Fixes where the target goes (see [`Target`]) and returns libxcp's `no_target_directory`.
+///
+/// The first run records whether `dest` is a directory. A resumed run of a single source
+/// whose `dest` was not a directory then sets `no_target_directory`, so the source still
+/// becomes `dest` although the interrupted run created it. A job with no record (started by
+/// an older daemon) decides at run time, as before.
+fn fix_target(job: &Job, spec: &JobSpec, resumed: bool) -> Result<bool, String> {
+    let target = if resumed {
+        job.store.read_target(&job.id).map_err(|e| format!("cannot read {TARGET_FILE}: {e}"))?
+    } else {
+        let target = Target { into_dest: spec.dest.is_dir() };
+        job.store.write_target(&job.id, target).map_err(|e| format!("cannot write {TARGET_FILE}: {e}"))?;
+        Some(target)
+    };
+    Ok(resumed && spec.sources.len() == 1 && target.is_some_and(|t| !t.into_dest))
+}
+
 fn xcp_driver(driver: Driver) -> Drivers {
     match driver {
         Driver::ParFile => Drivers::ParFile,
@@ -518,6 +535,7 @@ fn run_job(job: &Arc<Job>, control: JobControl) -> JobState {
     let loaded = xcp_config(&spec.options)
         .and_then(|mut c| {
             c.resume_paths = resume?.map(Arc::new);
+            c.no_target_directory = fix_target(job, &spec, c.resume_paths.is_some())?;
             Ok(Arc::new(c))
         })
         .and_then(|c| {

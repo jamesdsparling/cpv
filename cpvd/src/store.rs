@@ -4,6 +4,7 @@
 //! <state dir>/                      default ~/.cache/cpv
 //!   jobs/<id>/events.jsonl[.gz]     history (cpv_proto::history)
 //!   jobs/<id>/job.json              current summary, rewritten on each state change
+//!   jobs/<id>/target.json           where the target goes, fixed when the first run starts
 //!   queue.json                      ordered list of queued job ids
 //! ```
 //!
@@ -18,11 +19,23 @@ use std::time::{Duration, SystemTime};
 use cpv_proto::history::HistoryReader;
 use cpv_proto::{JobId, JobSummary};
 use log::warn;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 
 pub const JOB_FILE: &str = "job.json";
 pub const QUEUE_FILE: &str = "queue.json";
+pub const TARGET_FILE: &str = "target.json";
+
+/// Where a job's target goes, as decided when its first run started; a resumed run keeps it.
+///
+/// libxcp decides at run time whether a source goes inside `dest` (when `dest` is a
+/// directory) or becomes `dest`. A first run that copies a directory to a new name creates
+/// `dest`, so without this a resumed run would put the source inside it, one level too deep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Target {
+    /// `dest` was a directory: each source goes inside it.
+    pub into_dest: bool,
+}
 
 /// Paths under the state directory.
 #[derive(Clone, Debug)]
@@ -59,6 +72,20 @@ impl Store {
 
     pub fn write_summary(&self, summary: &JobSummary) -> io::Result<()> {
         write_json_atomic(&self.job_dir(&summary.id).join(JOB_FILE), summary)
+    }
+
+    pub fn write_target(&self, id: &JobId, target: Target) -> io::Result<()> {
+        write_json_atomic(&self.job_dir(id).join(TARGET_FILE), &target)
+    }
+
+    /// The job's recorded target; `None` for a job that has not started yet, or one started
+    /// by a daemon that did not record it.
+    pub fn read_target(&self, id: &JobId) -> io::Result<Option<Target>> {
+        match read_json(&self.job_dir(id).join(TARGET_FILE)) {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn write_queue(&self, queue: &[JobId]) -> io::Result<()> {
