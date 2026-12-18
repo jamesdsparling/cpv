@@ -567,17 +567,10 @@ fn run_job(job: &Arc<Job>, control: JobControl) -> JobState {
 }
 
 /// Accumulates libxcp's raw byte counts and writes them as `progress` every 50 ms.
-///
-/// libxcp reports no `Copied` bytes for a reflinked file or for the holes of a sparse one, so
-/// the bytes reported are the larger of the bytes copied and the sizes of the files finished:
-/// never going back, and equal to the total once every file is done.
-/// Workaround until #14 makes libxcp report those bytes.
 struct Recorder {
     job: Arc<Job>,
     /// Bytes libxcp reported copied.
     bytes: u64,
-    /// Sizes of the files finished.
-    ended_bytes: u64,
     total: u64,
     files_done: u64,
     errors: u64,
@@ -592,7 +585,6 @@ impl Recorder {
         Recorder {
             job,
             bytes: 0,
-            ended_bytes: 0,
             total: 0,
             files_done: 0,
             errors: 0,
@@ -618,7 +610,6 @@ impl Recorder {
             }
             StatusUpdate::FileEnd { path, size, elapsed } => {
                 self.files_done += 1;
-                self.ended_bytes += size;
                 let elapsed_ms = elapsed.as_millis() as u64;
                 self.job.record(EventKind::FileEnd { path, size, elapsed_ms });
             }
@@ -643,7 +634,7 @@ impl Recorder {
         }
         let now = Instant::now();
         self.last_tick = now;
-        let bytes = self.bytes.max(self.ended_bytes);
+        let bytes = self.bytes;
         let values = (bytes, self.total, self.files_done);
         if values == self.written {
             return;

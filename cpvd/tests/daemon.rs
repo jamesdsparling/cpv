@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use cpv_proto::history::HistoryReader;
 use cpv_proto::{
-    Conflict, Event, EventKind, Incoming, JobId, JobSpec, JobState, JobSummary, Mode, Op, Options,
+    Conflict, Event, EventKind, Incoming, JobId, JobSpec, JobState, JobSummary, Mode, Op, Options, Reflink,
     Reply, Request,
 };
 use tempfile::TempDir;
@@ -615,6 +615,57 @@ fn skip_policies_keep_existing_files_and_record_skipped() {
     assert!(v.iter().all(|(_, r)| r == "identical"), "{v:?}");
     assert!(v.iter().all(|(p, _)| !p.ends_with("a.txt")), "{v:?}");
     assert_eq!(fs::read(dest.join("src/a.txt")).unwrap(), b"hello");
+}
+
+/// A reflinked file (where the filesystem can) and a sparse one count their whole size as
+/// copied: progress climbs to the total and never past it.
+#[test]
+fn reflinked_and_sparse_files_count_as_copied() {
+    let tmp = TempDir::new().unwrap();
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+
+    // Dense, reflinked by `auto` where the filesystem supports it.
+    let dense = tmp.path().join("dense.bin");
+    let data: Vec<u8> = (0..2 * 1024 * 1024 + 5).map(|i| (i % 253) as u8).collect();
+    fs::write(&dense, &data).unwrap();
+    // Sparse: data at both ends, a 16 MiB hole between; copied with reflink off.
+    let sparse = tmp.path().join("sparse.bin");
+    let sparse_len = 16 * 1024 * 1024 + 8192;
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut f = fs::File::create(&sparse).unwrap();
+        f.write_all(&[7u8; 4096]).unwrap();
+        f.seek(SeekFrom::Start(sparse_len - 4096)).unwrap();
+        f.write_all(&[9u8; 4096]).unwrap();
+    }
+
+    for (file, reflink, size) in [
+        (&dense, Reflink::Auto, data.len() as u64),
+        (&sparse, Reflink::Never, sparse_len),
+    ] {
+        let mut s = spec(&[file], &dest);
+        s.options.reflink = reflink;
+        let id = c.start(s);
+        let events = c.subscribe(&id, 0);
+        assert_eq!(states(&events).last(), Some(&JobState::Completed), "{file:?}");
+        let progress: Vec<(u64, u64)> = events
+            .iter()
+            .filter_map(|e| match e.kind {
+                EventKind::Progress { bytes, total, .. } => Some((bytes, total)),
+                _ => None,
+            })
+            .collect();
+        assert!(progress.windows(2).all(|w| w[0].0 <= w[1].0), "{file:?}: {progress:?}");
+        assert!(progress.iter().all(|&(b, t)| b <= t), "{file:?}: {progress:?}");
+        assert_eq!(progress.last(), Some(&(size, size)), "{file:?}");
+        let sum = c.summary(&id);
+        assert_eq!((sum.bytes_done, sum.bytes_total), (size, Some(size)), "{file:?}");
+        let name = file.file_name().unwrap();
+        assert_eq!(fs::read(dest.join(name)).unwrap(), fs::read(file).unwrap(), "{file:?}");
+    }
 }
 
 /// The events in a job's uncompressed history, as JSON.
