@@ -349,10 +349,6 @@ fn attach(conn: Conn, id: &JobId, opts: &Opts) -> Result<()> {
     let mut f = Follower::new(id.clone(), next_req, opts.classic && !opts.no_progress);
     let outcome = f.run(&mut writer, &rx, view.as_ref(), || drop(keys));
     let outcome = outcome?;
-    if graph_shown(opts) {
-        // The graph's last frame leaves the cursor at the end of its bottom line.
-        eprintln!();
-    }
     match outcome {
         Outcome::Detached => {
             eprintln!("Detached from job {id}; it keeps running (`attach {id}` to watch it again).");
@@ -380,11 +376,6 @@ fn attach(conn: Conn, id: &JobId, opts: &Opts) -> Result<()> {
             }
         }
     }
-}
-
-/// Whether `attach` draws the graph (not the classic bar, not nothing).
-fn graph_shown(opts: &Opts) -> bool {
-    !opts.no_progress && !opts.classic && std::io::stdout().is_terminal()
 }
 
 /// The subscription state of `attach`, apart from the socket and the terminal so it can be

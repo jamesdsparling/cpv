@@ -29,7 +29,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Color;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 
@@ -599,6 +599,11 @@ impl GraphBar {
                     draw(buf, area, st, style);
                 });
                 let _ = term.clear();
+                // `clear` puts the cursor back where the last draw left
+                // it, at the end of the viewport's bottom line; move it to
+                // the start of the line just below the committed frame.
+                let top = term.get_frame().area().y;
+                let _ = term.set_cursor_position(Position::new(0, top));
                 let _ = term.show_cursor();
             }
         }
