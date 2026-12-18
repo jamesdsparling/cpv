@@ -20,7 +20,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::prelude::PermissionsExt;
 
 use linux_raw_sys::ioctl::{FS_IOC_FIEMAP, FIEMAP_EXTENT_LAST, FICLONE, FIEMAP_EXTENT_SHARED};
-use rustix::fs::CWD;
+use rustix::fs::{renameat_with, RenameFlags, CWD};
 use rustix::{fs::{copy_file_range, seek, mknodat, FileType, Mode, RawMode, SeekFrom}, io::Errno};
 
 use crate::Extent;
@@ -246,6 +246,21 @@ pub fn copy_node(src: &Path, dest: &Path) -> Result<()> {
 
     mknodat(CWD, dest, ftype, mode, dev)?;
     Ok(())
+}
+
+/// Rename `from` to `to` without replacing an existing `to`
+/// ([renameat2(2)](https://man7.org/linux/man-pages/man2/rename.2.html)
+/// with `RENAME_NOREPLACE`). Returns `false`, leaving both paths as
+/// they were, if the rename is not possible but a copy would be: `to`
+/// exists, the paths are on different filesystems, or the filesystem
+/// does not support the flag.
+pub fn rename_noreplace(from: &Path, to: &Path) -> Result<bool> {
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(true),
+        Err(Errno::EXIST) | Err(Errno::NOTEMPTY) | Err(Errno::XDEV)
+            | Err(Errno::INVAL) | Err(Errno::NOSYS) => Ok(false),
+        Err(errno) => Err(errno.into()),
+    }
 }
 
 /// Reflink a file. This will reuse the underlying data on disk for
@@ -822,6 +837,24 @@ mod tests {
         let to_acl = getfacl(&to, None)?;
         assert!(to_acl.contains(&acl));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_rename_noreplace() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (a, b, c) = (dir.path().join("a"), dir.path().join("b"), dir.path().join("c"));
+        std::fs::write(&a, "a")?;
+        std::fs::write(&c, "c")?;
+
+        assert!(rename_noreplace(&a, &b)?);
+        assert!(!a.exists());
+        assert_eq!(read(&b)?, b"a");
+
+        // An existing destination is left alone.
+        assert!(!rename_noreplace(&b, &c)?);
+        assert_eq!(read(&b)?, b"a");
+        assert_eq!(read(&c)?, b"c");
         Ok(())
     }
 }

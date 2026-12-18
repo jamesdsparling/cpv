@@ -40,6 +40,7 @@ pub use backend::{
     next_sparse_segments,
     map_extents,
     reflink,
+    rename_noreplace,
 };
 pub use common::{
     allocate_file,

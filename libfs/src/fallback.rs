@@ -59,6 +59,21 @@ pub fn copy_node(src: &Path, _dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Rename `from` to `to` unless `to` exists. Not atomic on this OS:
+/// a `to` created between the check and the rename is replaced.
+/// Returns `false` if `to` exists or the paths are on different
+/// filesystems.
+pub fn rename_noreplace(from: &Path, to: &Path) -> Result<bool> {
+    if to.symlink_metadata().is_ok() {
+        return Ok(false);
+    }
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub fn reflink(_infd: &File, _outfd: &File) -> Result<bool> {
     Ok(false)
 }
