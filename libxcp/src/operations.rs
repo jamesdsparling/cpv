@@ -210,7 +210,9 @@ impl Drop for CopyHandle {
 #[derive(Debug)]
 pub enum Operation {
     Copy(PathBuf, PathBuf),
-    Link(PathBuf, PathBuf),
+    /// Make a symlink at `to` pointing at `text`, the link text read
+    /// from the source link `from` (the path errors are reported under).
+    Link { from: PathBuf, text: PathBuf, to: PathBuf },
     Special(PathBuf, PathBuf),
 }
 
@@ -364,7 +366,10 @@ fn walk_entry(epath: &Path, source: &Path, target_base: &Path, config: &Config) 
     let step = match ft {
         FileType::File => Step::File(from, target, meta.len()),
 
-        FileType::Symlink => Step::Op(Operation::Link(read_link(from)?, target)),
+        FileType::Symlink => {
+            let text = read_link(&from)?;
+            Step::Op(Operation::Link { from, text, to: target })
+        }
 
         FileType::Dir => {
             // Create dir tree immediately as we can't

@@ -326,9 +326,9 @@ pub(crate) fn run_operation(
                 Err(e) => (from, Err(e)),
             }
         }
-        Operation::Link(from, to) => {
-            info!("Worker[{id:?}]: Symlink {from:?} -> {to:?}");
-            let r = copy_link(&from, &to, config);
+        Operation::Link { from, text, to } => {
+            info!("Worker[{id:?}]: Symlink {from:?} ({text:?}) -> {to:?}");
+            let r = copy_link(&text, &to, config);
             (from, r)
         }
         Operation::Special(from, to) => {
