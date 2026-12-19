@@ -942,7 +942,7 @@ fn resumed_copy_or_move_to_a_new_name_is_not_nested() {
 }
 
 #[test]
-fn failed_move_keeps_every_source() {
+fn move_with_a_failed_file_moves_the_rest_and_keeps_the_failed_source() {
     let tmp = TempDir::new().unwrap();
     let Some(other) = other_device(tmp.path()) else {
         eprintln!("skipped: no second filesystem in /dev/shm");
@@ -960,18 +960,21 @@ fn failed_move_keeps_every_source() {
     let id = c.start(move_spec(&[&src], other.path()));
     let events = c.subscribe(&id, 0);
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(states(&events).last(), Some(&JobState::Failed));
-    let errors: Vec<_> = events
-        .iter()
-        .filter_map(|e| match &e.kind {
-            EventKind::Error { path, msg } => Some((path.clone(), msg.clone())),
-            _ => None,
-        })
-        .collect();
-    assert!(errors.iter().any(|(_, m)| m.contains("Permission denied")), "{errors:?}");
-    assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"hello");
-    assert_eq!(fs::read(src.join("sub/b.txt")).unwrap(), b"world");
-    assert!(src.join("big.bin").exists());
+    assert_eq!(states(&events).last(), Some(&JobState::Completed));
+    let errors = error_events(&events);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0.as_deref(), Some(unreadable.as_path()));
+    assert!(errors[0].1.contains("Permission denied"), "{errors:?}");
+    let s = c.wait_state(&id, JobState::Completed);
+    assert_eq!((s.files_done, s.errors), (2, 1));
+    // The failed source and its directories stay; the moved ones are gone.
+    assert_eq!(fs::read(&unreadable).unwrap(), b"world");
+    assert!(!src.join("a.txt").exists());
+    assert!(!src.join("big.bin").exists());
+    let moved = other.path().join("src");
+    assert_eq!(fs::read(moved.join("a.txt")).unwrap(), b"hello");
+    assert_eq!(fs::metadata(moved.join("big.bin")).unwrap().len(), 3 * 1024 * 1024 + 17);
+    assert!(!moved.join("sub/b.txt").exists());
 }
 
 #[test]

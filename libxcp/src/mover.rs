@@ -13,14 +13,18 @@
 //! * The other sources are copied by the driver as usual. Only after the
 //!   whole copy finished without errors are the sources deleted: each
 //!   file once its destination passed [Verify], then directories bottom
-//!   up. A source whose destination was kept by
+//!   up. In keep-going mode ([Config::keep_going]) a copy whose only
+//!   errors were failed files ([XcpError::FilesFailed]) still deletes
+//!   the sources that copied, like `mv`: the failed sources stay, and so
+//!   do the directories holding them; the move then returns the copy's
+//!   [XcpError::FilesFailed]. A source whose destination was kept by
 //!   [Conflict::Skip](crate::config::Conflict::Skip) is not deleted, nor
 //!   one that `.gitignore` excluded from the copy; directories still
 //!   holding such files stay too. A file that fails verification is kept
 //!   and reported as [XcpError::VerifyFailed].
 //!
 //! `ScanDone` counts the renamed files and bytes as well as the copied
-//! ones. A cancel or an error during the copy deletes nothing, so a
+//! ones. A cancel or an error that stopped the copy deletes nothing, so a
 //! cancelled move never loses data; a cancel during the delete phase
 //! stops it with the remaining sources in place.
 //!
@@ -78,7 +82,11 @@ struct MoveUpdater {
     inner: Arc<dyn StatusUpdater>,
     renamed: Renamed,
     kept: Mutex<HashSet<PathBuf>>,
-    errors: AtomicU64,
+    /// Source paths of the files the copy reported as failed.
+    failed: Mutex<HashSet<PathBuf>>,
+    /// Errors that name no path: the delete phase cannot tell what
+    /// they spared.
+    pathless: AtomicU64,
 }
 
 impl StatusUpdater for MoveUpdater {
@@ -93,7 +101,14 @@ impl StatusUpdater for MoveUpdater {
                 StatusUpdate::Skipped { path, reason: SkipReason::Exists }
             }
             StatusUpdate::Error { path, err } => {
-                self.errors.fetch_add(1, Ordering::Relaxed);
+                match &path {
+                    Some(p) => {
+                        self.failed.lock().unwrap_or_else(|e| e.into_inner()).insert(p.clone());
+                    }
+                    None => {
+                        self.pathless.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 StatusUpdate::Error { path, err }
             }
             other => other,
@@ -159,23 +174,36 @@ pub(crate) fn move_sources<D: CopyDriver + ?Sized>(
         inner: stats.clone(),
         renamed,
         kept: Mutex::new(HashSet::new()),
-        errors: AtomicU64::new(0),
+        failed: Mutex::new(HashSet::new()),
+        pathless: AtomicU64::new(0),
     });
     let copy_sources = to_copy.iter().map(|(s, _)| s.clone()).collect();
-    driver.copy_with_control(copy_sources, dest, updater.clone(), control.clone())?;
-    let errors = updater.errors.load(Ordering::Relaxed);
-    if errors > 0 {
+    let copied = driver.copy_with_control(copy_sources, dest, updater.clone(), control.clone());
+    let failed = std::mem::take(&mut *updater.failed.lock().unwrap_or_else(|e| e.into_inner()));
+    let pathless = updater.pathless.load(Ordering::Relaxed);
+    // Only per-file failures of a keep-going copy let the delete phase
+    // run: every other error stopped the copy part way.
+    let files_failed = match &copied {
+        Ok(()) => None,
+        Err(e) => match e.downcast_ref::<XcpError>() {
+            Some(XcpError::FilesFailed(n)) if config.keep_going && pathless == 0 => Some(*n),
+            _ => return copied,
+        },
+    };
+    if files_failed.is_none() && (pathless > 0 || !failed.is_empty()) {
+        let errors = pathless + failed.len() as u64;
         return Err(XcpError::CopyError(format!("{errors} error(s) during the copy; sources not deleted")).into());
     }
 
     let kept = std::mem::take(&mut *updater.kept.lock().unwrap_or_else(|e| e.into_inner()));
     let mut first_failed = None;
     for (source, target) in to_copy {
-        delete_source(&source, &target, config, &kept, verify, &stats, &control, &mut first_failed)?;
+        delete_source(&source, &target, config, &kept, &failed, verify, &stats, &control, &mut first_failed)?;
     }
-    match first_failed {
-        Some(path) => Err(XcpError::VerifyFailed(path).into()),
-        None => Ok(()),
+    match (first_failed, files_failed) {
+        (Some(path), _) => Err(XcpError::VerifyFailed(path).into()),
+        (None, Some(_)) => copied,
+        (None, None) => Ok(()),
     }
 }
 
@@ -239,12 +267,15 @@ fn tree_size(path: &Path) -> Result<(u64, u64)> {
 
 /// Delete the copied tree `source`: files whose `target` passes
 /// `verify`, then directories bottom up, as far as they are empty.
+/// Paths in `kept` (destination kept by the conflict policy) and in
+/// `failed` (the copy failed; also anything below them) stay.
 #[allow(clippy::too_many_arguments)]
 fn delete_source(
     source: &Path,
     target_base: &Path,
     config: &Config,
     kept: &HashSet<PathBuf>,
+    failed: &HashSet<PathBuf>,
     verify: Verify,
     stats: &Arc<dyn StatusUpdater>,
     control: &JobControl,
@@ -279,6 +310,10 @@ fn delete_source(
         }
         if kept.contains(&from) {
             debug!("Keeping {epath:?}: destination kept by the conflict policy");
+            continue;
+        }
+        if !failed.is_empty() && from.ancestors().any(|a| failed.contains(a)) {
+            debug!("Keeping {epath:?}: its copy failed");
             continue;
         }
         if verified(&from, &meta, &target, verify, control)? {
@@ -636,6 +671,80 @@ mod tests {
 
         assert!(r.is_err());
         check_moved(&src);
+        Ok(())
+    }
+
+    /// `make_tree` with `sub/b` unreadable, or `None` when it can be read
+    /// anyway (root).
+    fn tree_with_unreadable(root: &Path) -> Option<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let src = make_tree(root);
+        fs::set_permissions(src.join("sub/b"), fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(src.join("sub/b")).is_ok() {
+            eprintln!("skipped: unreadable file is readable (root?)");
+            return None;
+        }
+        Some(src)
+    }
+
+    #[test]
+    fn keep_going_moves_what_copied_and_keeps_failed_sources() -> Result<()> {
+        for drv in drivers() {
+            let tmp = TempDir::new()?;
+            let Some(src) = tree_with_unreadable(tmp.path()) else { return Ok(()) };
+            let dest = tmp.path().join("dest");
+            create_dir_all(&dest)?;
+            let rec = Arc::new(Recorder::default());
+            let config = Config { keep_going: true, ..Config::default() };
+
+            let r = run(drv, config, vec![src.clone()], &dest, &rec, JobControl::new(), Verify::Contents, false);
+
+            let err = r.unwrap_err();
+            assert!(matches!(err.downcast_ref::<XcpError>(), Some(XcpError::FilesFailed(1))), "{drv:?}: {err}");
+            assert_eq!(rec.errors().len(), 1, "{drv:?}: only the failed file: {:?}", rec.errors());
+            assert!(src.join("sub/b").symlink_metadata().is_ok(), "{drv:?}: failed source kept");
+            assert!(!src.join("a").exists(), "{drv:?}: copied file deleted");
+            assert!(src.join("sub/link").symlink_metadata().is_err(), "{drv:?}: copied link deleted");
+            assert_eq!(fs::read(dest.join("src/a"))?, b"aaaaa");
+            assert_eq!(read_link(dest.join("src/sub/link"))?, Path::new("../a"));
+            assert!(!dest.join("src/sub/b").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keep_going_keeps_directories_of_failed_sources_only() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let Some(src) = tree_with_unreadable(tmp.path()) else { return Ok(()) };
+        create_dir_all(src.join("other"))?;
+        write(src.join("other/c"), "c")?;
+        let dest = tmp.path().join("dest");
+        create_dir_all(&dest)?;
+        let rec = Arc::new(Recorder::default());
+        let config = Config { keep_going: true, ..Config::default() };
+
+        let r = run(Drivers::ParFile, config, vec![src.clone()], &dest, &rec, JobControl::new(), Verify::Size, false);
+
+        assert!(r.is_err());
+        assert!(!src.join("other").exists(), "emptied directory deleted");
+        assert!(src.join("sub").is_dir() && src.is_dir(), "ancestors of the failed source kept");
+        assert_eq!(fs::read(dest.join("src/other/c"))?, b"c");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_file_without_keep_going_deletes_nothing() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let Some(src) = tree_with_unreadable(tmp.path()) else { return Ok(()) };
+        let dest = tmp.path().join("dest");
+        create_dir_all(&dest)?;
+        let rec = Arc::new(Recorder::default());
+
+        let r = run(Drivers::ParFile, Config::default(), vec![src.clone()], &dest, &rec, JobControl::new(), Verify::Size, false);
+
+        assert!(r.is_err());
+        assert_eq!(fs::read(src.join("a"))?, b"aaaaa");
+        assert!(src.join("sub/link").symlink_metadata().is_ok());
         Ok(())
     }
 

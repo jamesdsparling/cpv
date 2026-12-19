@@ -171,8 +171,9 @@ running/paused at daemon stop or crash -> interrupted
 - Per-file errors are logged as `error` events with the file's path and the job goes on (libxcp
   keep-going mode); the job ends `completed` with an error count (`errors` in its summary), or
   `failed` if it could not go on at all (destination missing, disk full, an `abort` conflict). The
-  error that stopped it is an `error` event too. A move whose copy had failed files deletes no source
-  and ends `failed`.
+  error that stopped it is an `error` event too. A move whose copy had failed files deletes the
+  sources of the files that copied, like `mv`, keeps the failed ones (and the directories holding
+  them) and ends `completed` with one error per failed file.
 - **Daemon restart**: queued jobs stay queued and start again. Jobs that were running or paused
   become `interrupted` (the history says how far they got). `cpv resume ID` on an interrupted job
   starts it again with its own conflict policy, except for the files its earlier runs started (their
@@ -185,8 +186,8 @@ running/paused at daemon stop or crash -> interrupted
   overwritten on resume. Special files (FIFOs) get no `file_start` either, so a resumed `abort` job
   can stop at one the interrupted run made.
 - **Cancel** stops the workers at the next block and removes the partially written current file(s);
-  files already finished stay. For a move, sources are deleted only after the whole copy succeeded
-  (below), so a cancelled move never loses data.
+  files already finished stay. For a move, sources are deleted only after the whole copy finished
+  (all files copied or, as above, failed), so a cancelled move never loses data.
 
 ### State on disk
 
@@ -220,7 +221,8 @@ configurable and defaults to `~/.cache/cpv`.
 2. **Move mode**: per top-level source, if source and destination parent are on the same device
    (`st_dev`), `rename(2)` and emit one `file_end` per renamed tree (bytes count as done at once).
    Otherwise copy the tree as now and, after the job finished without errors, delete the sources
-   (files first, then directories bottom-up). Verification before delete is an option (size always;
+   (files first, then directories bottom-up). In keep-going mode failed files do not stop the
+   delete: their sources and the directories holding them stay, the rest is deleted. Verification before delete is an option (size always;
    checksum opt-in, it reads both sides again). A new `StatusUpdate::Renamed` is not needed if the
    rename reports `FileStart`/`FileEnd` like a copy.
 3. **Conflict policy**: today `no_clobber` aborts the whole job at the first existing file

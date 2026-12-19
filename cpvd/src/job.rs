@@ -617,25 +617,19 @@ fn run_job(job: &Arc<Job>, control: JobControl) -> JobState {
     rec.tick(true);
 
     let result = copy.join().unwrap_or_else(|_| Err(anyhow::anyhow!("copy thread panicked")));
-    let files_failed = match result.as_ref().map_err(|e| e.downcast_ref::<XcpError>()) {
-        Err(Some(XcpError::FilesFailed(n))) => Some(*n),
-        _ => None,
-    };
+    let files_failed =
+        matches!(result.as_ref().map_err(|e| e.downcast_ref::<XcpError>()), Err(Some(XcpError::FilesFailed(_))));
     match result {
         Ok(()) => JobState::Completed,
         Err(e) if is_cancelled_error(&e) => JobState::Cancelled,
-        // Every other file was copied; the failed ones are `error` events.
-        Err(_) if files_failed.is_some() && spec.mode == Mode::Copy => JobState::Completed,
+        // Every other file was copied (and for a move, its source deleted); the failed ones
+        // are `error` events and their sources stay.
+        Err(_) if files_failed => JobState::Completed,
         Err(e) => {
             // libxcp reports an error that stops the copy as an `error` event before it
-            // returns it, and a move whose copy had failed files deletes no source; record
-            // the result only when no event said why the job failed.
-            if rec.errors == 0 || files_failed.is_some() {
-                let msg = match files_failed {
-                    Some(n) => format!("{n} file(s) could not be copied; no source was deleted"),
-                    None => e.to_string(),
-                };
-                job.record(EventKind::Error { path: None, msg });
+            // returns it; record the result only when no event said why the job failed.
+            if rec.errors == 0 {
+                job.record(EventKind::Error { path: None, msg: e.to_string() });
             }
             JobState::Failed
         }
