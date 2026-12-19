@@ -20,7 +20,6 @@
 
 use std::cmp;
 use std::ops::Range;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,10 +33,10 @@ use blocking_threadpool::{Builder, ThreadPool};
 
 use crate::config::Config;
 use crate::control::JobControl;
-use crate::drivers::{collect_join, copy_special, is_disk_full, report_walk_error, send_error, CopyDriver, Failures};
+use crate::drivers::{is_disk_full, run_driver, run_operation, send_error, CopyDriver, Failures, FileCopied};
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
-use crate::operations::{replace_link_target, CopyHandle, Operation, tree_walker};
+use crate::operations::{CopyHandle, Operation};
 use libfs::{copy_file_offset, map_extents, merge_extents, probably_sparse};
 
 // ********************************************************************** //
@@ -87,36 +86,9 @@ impl CopyDriver for Driver {
         stats: Arc<dyn StatusUpdater>,
         control: JobControl,
     ) -> Result<()> {
-        let (file_tx, file_rx) = cbc::unbounded::<Operation>();
-
-        // Start (single) dispatch worker
-        let dispatcher = {
-            let q_config = self.config.clone();
-            let st = stats.clone();
-            let ctl = control.clone();
-            thread::spawn(move || dispatch_worker(file_rx, &st, q_config, ctl))
-        };
-
-        // Thread which walks the file tree and sends jobs to the
-        // workers. The worker tx channel is moved to the walker so it is
-        // closed, which will cause the workers to shutdown on completion.
-        let walk_worker = {
-            let sc = stats.clone();
-            let d = dest.to_path_buf();
-            let c = self.config.clone();
-            let ctl = control.clone();
-            thread::spawn(move || tree_walker(sources, &d, &c, file_tx, sc, ctl))
-        };
-
-        let mut cancelled = false;
-        let walked = collect_join(walk_worker.join(), "Error walking copy tree", &control, &mut cancelled);
-        report_walk_error(walked, &stats)?;
-        collect_join(dispatcher.join(), "Error dispatching copy operation", &control, &mut cancelled)?;
-
-        if cancelled {
-            return Err(XcpError::Cancelled.into());
-        }
-        Ok(())
+        // A single dispatcher splits each file into blocks on its pool.
+        let dispatcher = |work| dispatch_worker(work, &stats, self.config.clone(), control.clone());
+        run_driver(sources, dest, &self.config, &stats, &control, 1, dispatcher)
     }
 }
 
@@ -397,37 +369,10 @@ fn dispatch_worker(
             if has_failure(&failure) {
                 continue;
             }
-            match op {
-                Operation::Copy(from, to) => {
-                    info!("Dispatch[{:?}]: Copy {:?} -> {:?}", thread::current().id(), from, to);
-                    let size = from.metadata().map(|m| m.len()).unwrap_or(0);
-                    stats.send(StatusUpdate::FileStart { path: from.clone(), size })?;
-                    let r = queue_file_blocks(&from, &to, size, &copy_pool, stats, &config, &control, &failure);
-                    if let Err(e) = r {
-                        failure.files.go_on(&from, e, stats)?;
-                    }
-                }
-
-                // Inline the following operations as the should be near-instant.
-                Operation::Link(from, to) => {
-                    info!("Dispatch[{:?}]: Symlink {:?} -> {:?}", thread::current().id(), from, to);
-                    if let Err(e) = replace_link_target(&to, &config) {
-                        failure.files.go_on(&from, e, stats)?;
-                        continue;
-                    }
-                    let r = symlink(&from, &to);
-                    if let Err(e) = r {
-                        failure.files.go_on(&from, e.into(), stats)?;
-                    }
-                }
-
-                Operation::Special(from, to) => {
-                    info!("Dispatch[{:?}]: Special file {:?} -> {:?}", thread::current().id(), from, to);
-                    if let Err(e) = copy_special(&from, &to, &config) {
-                        failure.files.go_on(&from, e, stats)?;
-                    }
-                }
-            }
+            run_operation(op, &config, stats, &failure.files, |from, to, size| {
+                queue_file_blocks(from, to, size, &copy_pool, stats, &config, &control, &failure)?;
+                Ok(FileCopied::Queued)
+            })?;
         }
         Ok(())
     })();

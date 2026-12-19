@@ -14,7 +14,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::os::unix::fs::{chown, MetadataExt};
+use std::os::unix::fs::{chown, symlink, MetadataExt};
 use std::{cmp, thread};
 use std::fs::{self, canonicalize, create_dir_all, read_link, remove_file, File, Metadata, OpenOptions};
 use std::path::{Component, Path, PathBuf};
@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel as cbc;
 use libfs::{
-    allocate_file, copy_file_bytes, copy_owner, copy_permissions, copy_timestamps, next_sparse_segments, probably_sparse, reflink, sync, FileType
+    allocate_file, copy_file_bytes, copy_node, copy_owner, copy_permissions, copy_timestamps, next_sparse_segments, probably_sparse, reflink, sync, FileType
 };
 use log::{debug, error, info, warn};
 use walkdir::WalkDir;
@@ -485,6 +485,32 @@ pub(crate) fn replace_link_target(to: &Path, config: &Config) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Make the symlink `to` pointing at `target`, replacing an existing
+/// destination as [replace_link_target] does.
+pub(crate) fn copy_link(target: &Path, to: &Path, config: &Config) -> Result<()> {
+    replace_link_target(to, config)?;
+    symlink(target, to)?;
+    Ok(())
+}
+
+/// Create the special file (fifo, device) `to` like `from`, handling an
+/// existing destination by the conflict policy.
+pub(crate) fn copy_special(from: &Path, to: &Path, config: &Config) -> Result<()> {
+    let conflict = config.conflict_for(from);
+    if to.exists() {
+        if conflict == Conflict::Abort {
+            return Err(XcpError::DestinationExists("Destination file exists and --no-clobber is set.", to.to_path_buf()).into());
+        }
+        if conflict == Conflict::Backup {
+            backup_existing(to, conflict, config)?;
+        } else {
+            remove_file(to)?;
+        }
+    }
+    copy_node(from, to)?;
+    Ok(())
 }
 
 pub(crate) fn empty_path(path: &Path) -> bool {

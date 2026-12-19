@@ -18,19 +18,17 @@
 //! modern NVME devices, but can bottleneck on larger files.
 
 use crossbeam_channel as cbc;
-use log::{debug, info};
-use std::os::unix::fs::symlink;
+use log::debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
 
 use crate::config::Config;
-use crate::control::{is_cancelled_error, JobControl};
-use crate::drivers::{collect_join, copy_special, report_walk_error, CopyDriver, Failures};
-use crate::errors::{Result, XcpError};
-use crate::feedback::{StatusUpdate, StatusUpdater};
-use crate::operations::{replace_link_target, CopyHandle, Operation, tree_walker};
+use crate::control::JobControl;
+use crate::drivers::{run_driver, run_operation, CopyDriver, Failures, FileCopied};
+use crate::errors::Result;
+use crate::feedback::StatusUpdater;
+use crate::operations::{CopyHandle, Operation};
 
 // ********************************************************************** //
 
@@ -54,57 +52,12 @@ impl CopyDriver for Driver {
         stats: Arc<dyn StatusUpdater>,
         control: JobControl,
     ) -> Result<()> {
-        let (work_tx, work_rx) = cbc::unbounded();
-
-        // Thread which walks the file tree and sends jobs to the
-        // workers. The worker tx channel is moved to the walker so it is
-        // closed, which will cause the workers to shutdown on completion.
-        let walk_worker = {
-            let sc = stats.clone();
-            let d = dest.to_path_buf();
-            let o = self.config.clone();
-            let ctl = control.clone();
-            thread::spawn(move || tree_walker(sources, &d, &o, work_tx, sc, ctl))
-        };
-
-        // Worker threads. Will consume work and then shutdown once the
-        // queue is closed by the walker.
-        let failures = Arc::new(Failures::new(&self.config));
-        let nworkers = self.config.num_workers();
-        let mut joins = Vec::with_capacity(nworkers);
-        for _ in 0..nworkers {
-            let copy_worker = {
-                let wrx = work_rx.clone();
-                let sc = stats.clone();
-                let conf = self.config.clone();
-                let ctl = control.clone();
-                let fl = failures.clone();
-                thread::spawn(move || copy_worker(wrx, &conf, sc, ctl, &fl))
-            };
-            joins.push(copy_worker);
-        }
-
-        let mut cancelled = false;
-        // Join every thread before returning, so no worker is still
-        // writing after copy() returns; report the first error.
-        let walked = collect_join(walk_worker.join(), "Error walking copy tree", &control, &mut cancelled);
-        let mut first_err = report_walk_error(walked, &stats).err();
-        for handle in joins {
-            let r = collect_join(handle.join(), "Error during copy operation", &control, &mut cancelled);
-            if let Err(e) = r {
-                first_err.get_or_insert(e);
-            }
-        }
-        if let Some(e) = first_err {
-            return Err(e);
-        }
-
-        if cancelled {
-            return Err(XcpError::Cancelled.into());
-        }
+        // One worker per file: each copies whole files from the queue.
+        let failures = Failures::new(&self.config);
+        let worker = |work| copy_worker(work, &self.config, &stats, &control, &failures);
+        run_driver(sources, dest, &self.config, &stats, &control, self.config.num_workers(), worker)?;
         failures.result()
     }
-
 }
 
 // ********************************************************************** //
@@ -112,8 +65,8 @@ impl CopyDriver for Driver {
 fn copy_worker(
     work: cbc::Receiver<Operation>,
     config: &Arc<Config>,
-    updates: Arc<dyn StatusUpdater>,
-    control: JobControl,
+    updates: &Arc<dyn StatusUpdater>,
+    control: &JobControl,
     failures: &Failures,
 ) -> Result<()> {
     debug!("Starting copy worker {:?}", thread::current().id());
@@ -124,53 +77,10 @@ fn copy_worker(
             break;
         }
         debug!("Received operation {op:?}");
-
-        match op {
-            Operation::Copy(from, to) => {
-                info!("Worker[{:?}]: Copy {:?} -> {:?}", thread::current().id(), from, to);
-                // copy_file() sends back its own updates, but we should
-                // send back any errors as they may have occurred
-                // before the copy started..
-                let size = from.metadata().map(|m| m.len()).unwrap_or(0);
-                updates.send(StatusUpdate::FileStart { path: from.clone(), size })?;
-                let started = Instant::now();
-                let r = CopyHandle::new(&from, &to, config, &control)
-                    .and_then(|hdl| hdl.copy_file(&updates));
-                if r.is_ok() {
-                    updates.send(StatusUpdate::FileEnd {
-                        path: from.clone(),
-                        size,
-                        elapsed: started.elapsed(),
-                    })?;
-                }
-                if let Err(e) = r {
-                    if is_cancelled_error(&e) {
-                        info!("Worker[{:?}]: Cancelled during {:?}", thread::current().id(), from);
-                        return Err(e)
-                    }
-                    failures.go_on(&from, e, &updates)?;
-                }
-            }
-
-            Operation::Link(from, to) => {
-                info!("Worker[{:?}]: Symlink {:?} -> {:?}", thread::current().id(), from, to);
-                if let Err(e) = replace_link_target(&to, config) {
-                    failures.go_on(&from, e, &updates)?;
-                    continue;
-                }
-                if let Err(e) = symlink(&from, &to) {
-                    failures.go_on(&from, e.into(), &updates)?;
-                }
-            }
-
-            Operation::Special(from, to) => {
-                info!("Worker[{:?}]: Special file {:?} -> {:?}", thread::current().id(), from, to);
-                if let Err(e) = copy_special(&from, &to, config) {
-                    failures.go_on(&from, e, &updates)?;
-                }
-            }
-
-        }
+        run_operation(op, config, updates, failures, |from, to, _size| {
+            CopyHandle::new(from, to, config, control)?.copy_file(updates)?;
+            Ok(FileCopied::Done)
+        })?;
     }
     debug!("Copy worker {:?} shutting down", thread::current().id());
     Ok(())
@@ -179,8 +89,9 @@ fn copy_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feedback::StatusUpdate;
     use std::fs::{self, Permissions};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use std::sync::Mutex;
     use tempfile::TempDir;
 

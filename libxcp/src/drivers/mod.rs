@@ -37,7 +37,6 @@ pub mod parblock;
 
 use std::error::Error;
 use std::fmt::Display;
-use std::fs::remove_file;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::result;
@@ -45,15 +44,16 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
-use libfs::copy_node;
-use log::error;
+use crossbeam_channel as cbc;
+use log::{error, info};
 
-use crate::config::{Config, Conflict};
+use crate::config::Config;
 use crate::control::{is_cancelled_error, JobControl};
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
-use crate::operations::backup_existing;
+use crate::operations::{copy_link, copy_special, tree_walker, Operation};
 
 /// The trait specifying driver operations; drivers should implement
 /// this.
@@ -141,7 +141,7 @@ impl Failures {
     /// Handle the error `err` of the file `path`. In keep-going mode
     /// record it and return `Ok` so the caller goes on with the next
     /// file. Otherwise, and for errors that stop any copy
-    /// ([Conflict::Abort], a full disk), report it and return it; a full
+    /// ([crate::config::Conflict::Abort], a full disk), report it and return it; a full
     /// disk also stops the other workers. A cancel is returned as it is.
     pub(crate) fn go_on(&self, path: &Path, err: anyhow::Error, updates: &Arc<dyn StatusUpdater>) -> Result<()> {
         if is_cancelled_error(&err) {
@@ -213,22 +213,111 @@ pub(crate) fn is_disk_full<'a>(mut chain: impl Iterator<Item = &'a (dyn Error + 
     })
 }
 
-/// Create the special file (fifo, device) `to` like `from`, handling an
-/// existing destination by the conflict policy.
-pub(crate) fn copy_special(from: &Path, to: &Path, config: &Config) -> Result<()> {
-    let conflict = config.conflict_for(from);
-    if to.exists() {
-        if conflict == Conflict::Abort {
-            return Err(XcpError::DestinationExists("Destination file exists and --no-clobber is set.", to.to_path_buf()).into());
+/// Run a copy job: walk `sources` on one thread and hand the operations
+/// to `consumers` threads, each running `consumer` until the queue is
+/// closed. Every thread is joined before this returns, so nothing is
+/// still writing afterwards. Returns the first error (a walk error is
+/// reported first), or [XcpError::Cancelled] once the job is cancelled.
+pub(crate) fn run_driver<F>(
+    sources: Vec<PathBuf>,
+    dest: &Path,
+    config: &Config,
+    stats: &Arc<dyn StatusUpdater>,
+    control: &JobControl,
+    consumers: usize,
+    consumer: F,
+) -> Result<()>
+where
+    F: Fn(cbc::Receiver<Operation>) -> Result<()> + Sync,
+{
+    let (work_tx, work_rx) = cbc::unbounded();
+    thread::scope(|s| {
+        // The walker owns the sender, so the queue closes when it ends
+        // and the consumers shut down once it is drained.
+        let walker = {
+            let (st, ctl) = (stats.clone(), control.clone());
+            s.spawn(move || tree_walker(sources, dest, config, work_tx, st, ctl))
+        };
+        let joins: Vec<_> = (0..consumers)
+            .map(|_| {
+                let rx = work_rx.clone();
+                let consumer = &consumer;
+                s.spawn(move || consumer(rx))
+            })
+            .collect();
+        drop(work_rx);
+
+        let mut cancelled = false;
+        let walked = match collect_join(walker.join(), "Error walking copy tree", control, &mut cancelled) {
+            // Every consumer stopped early; their own errors say why.
+            Err(e) if e.downcast_ref::<cbc::SendError<Operation>>().is_some() => Ok(()),
+            r => r,
+        };
+        let mut first_err = report_walk_error(walked, stats).err();
+        for join in joins {
+            if let Err(e) = collect_join(join.join(), "Error during copy operation", control, &mut cancelled) {
+                first_err.get_or_insert(e);
+            }
         }
-        if conflict == Conflict::Backup {
-            backup_existing(to, conflict, config)?;
-        } else {
-            remove_file(to)?;
+        match first_err {
+            Some(e) => Err(e),
+            None if cancelled => Err(XcpError::Cancelled.into()),
+            None => Ok(()),
         }
+    })
+}
+
+/// How a driver's copy of one file went, if it did not fail.
+pub(crate) enum FileCopied {
+    /// The file is copied: [run_operation] sends its `FileEnd`.
+    Done,
+    /// The copy is queued; the driver sends `FileEnd` when it finishes.
+    Queued,
+}
+
+/// Carry out one operation from the walker, the same way in every
+/// driver. A file is announced with `FileStart` and handed to `copy`
+/// (source, destination, size), the driver's own scheduling of its
+/// bytes; links and special files are near-instant and made inline.
+/// Errors are handled by `failures` (see [Failures::go_on]).
+pub(crate) fn run_operation(
+    op: Operation,
+    config: &Config,
+    updates: &Arc<dyn StatusUpdater>,
+    failures: &Failures,
+    copy: impl FnOnce(&Path, &Path, u64) -> Result<FileCopied>,
+) -> Result<()> {
+    let id = thread::current().id();
+    let (from, r) = match op {
+        Operation::Copy(from, to) => {
+            info!("Worker[{id:?}]: Copy {from:?} -> {to:?}");
+            let size = from.metadata().map(|m| m.len()).unwrap_or(0);
+            updates.send(StatusUpdate::FileStart { path: from.clone(), size })?;
+            let started = Instant::now();
+            match copy(&from, &to, size) {
+                Ok(FileCopied::Done) => {
+                    let elapsed = started.elapsed();
+                    return updates.send(StatusUpdate::FileEnd { path: from, size, elapsed });
+                }
+                Ok(FileCopied::Queued) => return Ok(()),
+                Err(e) => (from, Err(e)),
+            }
+        }
+        Operation::Link(from, to) => {
+            info!("Worker[{id:?}]: Symlink {from:?} -> {to:?}");
+            let r = copy_link(&from, &to, config);
+            (from, r)
+        }
+        Operation::Special(from, to) => {
+            info!("Worker[{id:?}]: Special file {from:?} -> {to:?}");
+            let r = copy_special(&from, &to, config);
+            (from, r)
+        }
+    };
+    match r {
+        Ok(()) => Ok(()),
+        Err(e) => failures.go_on(&from, e, updates),
     }
-    copy_node(from, to)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -322,6 +411,97 @@ mod tests {
         let errors = errors.0.lock().unwrap();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].0, None);
+    }
+
+    /// Keeps a summary of every update except `Copied`, whose count
+    /// depends on how the driver splits the bytes: only its total is kept.
+    #[derive(Default)]
+    struct Kinds {
+        kinds: std::sync::Mutex<Vec<String>>,
+        copied: AtomicU64,
+    }
+
+    impl StatusUpdater for Kinds {
+        fn send(&self, update: StatusUpdate) -> Result<()> {
+            let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+            let kind = match update {
+                StatusUpdate::Copied(n) => {
+                    self.copied.fetch_add(n, Ordering::Relaxed);
+                    return Ok(());
+                }
+                StatusUpdate::Size(n) => format!("Size {n}"),
+                StatusUpdate::ScanDone { files, bytes } => format!("ScanDone {files} {bytes}"),
+                StatusUpdate::FileStart { path, size } => format!("FileStart {} {size}", name(&path)),
+                StatusUpdate::FileEnd { path, size, .. } => format!("FileEnd {} {size}", name(&path)),
+                StatusUpdate::Skipped { path, reason } => format!("Skipped {} {reason:?}", name(&path)),
+                StatusUpdate::Error { path, .. } => format!("Error {:?}", path.as_deref().map(name)),
+            };
+            self.kinds.lock().unwrap().push(kind);
+            Ok(())
+        }
+    }
+
+    // Both drivers report the same updates for the same tree: files of
+    // several sizes, a symlink, a fifo, an unreadable file (keep-going),
+    // and a file skipped because its destination exists.
+    #[cfg(feature = "parblock")]
+    #[test]
+    fn drivers_report_the_same_updates() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use crate::config::{Conflict, Reflink};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        for (name, n) in [("empty", 0usize), ("one", 1), ("block", 4096), ("blocks", 3 * 4096 + 7), ("sub/inner", 10)] {
+            std::fs::write(src.join(name), vec![0x5a; n]).unwrap();
+        }
+        std::fs::write(src.join("kept"), b"new").unwrap();
+        symlink("one", src.join("link")).unwrap();
+        let fifo = std::process::Command::new("mkfifo").arg(src.join("fifo")).status();
+        assert!(fifo.is_ok_and(|s| s.success()), "mkfifo failed");
+        let locked = src.join("locked");
+        std::fs::write(&locked, b"secret").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::File::open(&locked).is_err();
+
+        let run = |driver: Drivers| {
+            let dest = dir.path().join(format!("{driver:?}"));
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::write(dest.join("kept"), b"old").unwrap();
+            let config = Arc::new(Config {
+                workers: 2,
+                block_size: 4096,
+                keep_going: true,
+                reflink: Reflink::Never,
+                conflict: Conflict::Skip,
+                no_target_directory: true,
+                ..Config::default()
+            });
+            let kinds = Arc::new(Kinds::default());
+            let r = load_driver(driver, &config).unwrap().copy(vec![src.clone()], &dest, kinds.clone());
+            let mut k = std::mem::take(&mut *kinds.kinds.lock().unwrap());
+            // ScanDone comes after the walk, which runs alongside the copy.
+            k.sort();
+            (r.map_err(|e| e.to_string()), k, kinds.copied.load(Ordering::Relaxed), dest)
+        };
+        let (pf_r, pf, pf_copied, pf_dest) = run(Drivers::ParFile);
+        let (pb_r, pb, pb_copied, pb_dest) = run(Drivers::ParBlock);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(pf, pb);
+        assert_eq!(pf_r, pb_r);
+        assert_eq!(pf_copied, pb_copied);
+        assert!(pf.iter().any(|k| k == "Skipped kept Exists"), "{pf:?}");
+        assert_eq!(pf.iter().filter(|k| k.starts_with("FileEnd")).count(), if unreadable { 5 } else { 6 }, "{pf:?}");
+        assert_eq!(pf.iter().any(|k| k == "Error Some(\"locked\")"), unreadable, "{pf:?}");
+        assert_eq!(pf_r.is_err(), unreadable);
+        for dest in [pf_dest, pb_dest] {
+            assert_eq!(std::fs::read(dest.join("blocks")).unwrap().len(), 3 * 4096 + 7);
+            assert_eq!(std::fs::read_link(dest.join("link")).unwrap(), Path::new("one"));
+            assert!(std::fs::symlink_metadata(dest.join("fifo")).is_ok());
+            assert_eq!(std::fs::read(dest.join("kept")).unwrap(), b"old");
+        }
     }
 
     #[test]
