@@ -51,8 +51,36 @@ pub enum Event {
     FileStart { path: PathBuf, size: u64 },
     /// A file copy has finished, with the time it took.
     FileEnd { path: PathBuf, size: u64, elapsed: Duration },
-    /// The job has ended; the view shows its final frame.
-    End,
+    /// The view's job is over (or no longer followed); the view shows its final frame.
+    End(Ending),
+}
+
+/// Why a view's [`Event::End`] came. Only a completed job is drawn as fully copied; the
+/// others freeze the last frame where the job stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ending {
+    Completed,
+    /// The user stopped watching; the job goes on.
+    Detached,
+    Failed,
+    Cancelled,
+    Interrupted,
+    /// The job ended but its final state is not known (the daemon no longer lists it).
+    Ended,
+}
+
+impl Ending {
+    /// How a summary of a job that stopped short starts: "Detached at", "Cancelled after", ...
+    pub fn stopped_at(self) -> &'static str {
+        match self {
+            Ending::Completed => "Copied",
+            Ending::Detached => "Detached at",
+            Ending::Failed => "Failed after",
+            Ending::Cancelled => "Cancelled after",
+            Ending::Interrupted => "Interrupted after",
+            Ending::Ended => "Ended after",
+        }
+    }
 }
 
 /// A progress display fed from an event stream.
@@ -166,7 +194,8 @@ impl Feed {
             Err(_) => false,
         };
         if first {
-            self.send(t, Event::End);
+            // The in-process copy only ends a successful copy; errors exit before this.
+            self.send(t, Event::End(Ending::Completed));
         }
     }
 }
@@ -227,7 +256,8 @@ impl View for VisualBar {
                 self.bar.set_position(*bytes);
             }
             Event::ScanDone { bytes, .. } => self.bar.set_length(*bytes),
-            Event::End => self.bar.finish(),
+            Event::End(Ending::Completed) => self.bar.finish(),
+            Event::End(_) => self.bar.abandon(),
             Event::FileStart { .. } | Event::FileEnd { .. } => {}
         }
     }
@@ -331,14 +361,14 @@ mod tests {
         assert_eq!(got, vec![
             (ms(3), Event::FileEnd { path: "/a".into(), size: 10, elapsed: ms(2) }),
             (ms(4), progress(10, 10, 1)),
-            (ms(4), Event::End),
+            (ms(4), Event::End(Ending::Completed)),
         ]);
     }
 
     #[test]
     fn replay_applies_every_event_in_order() {
         let rec = Recording::default();
-        let events = vec![(ms(0), progress(1, 2, 0)), (ms(50), progress(2, 2, 1)), (ms(60), Event::End)];
+        let events = vec![(ms(0), progress(1, 2, 0)), (ms(50), progress(2, 2, 1)), (ms(60), Event::End(Ending::Completed))];
         rec.replay(&mut events.clone().into_iter());
         assert_eq!(*rec.0.lock().unwrap(), events);
     }

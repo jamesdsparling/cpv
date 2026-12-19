@@ -26,7 +26,7 @@ use indicatif::{HumanBytes, HumanDuration};
 use libxcp::errors::Result;
 
 use crate::options::{Command, ConflictArg, ConnArgs, DriverArg, Opts, ReflinkArg, StartArgs, VerifyArg};
-use crate::progress::{self, Event, View};
+use crate::progress::{self, Ending, Event, View};
 
 /// Runs a daemon subcommand.
 pub fn run(cmd: &Command, opts: &Opts) -> Result<()> {
@@ -318,6 +318,23 @@ enum Outcome {
     Detached,
 }
 
+impl Outcome {
+    /// How the view's last frame shows this ending.
+    fn ending(&self) -> Ending {
+        match self {
+            Outcome::Detached => Ending::Detached,
+            Outcome::Ended(None) => Ending::Ended,
+            Outcome::Ended(Some(s)) => match s.state {
+                JobState::Completed => Ending::Completed,
+                JobState::Failed => Ending::Failed,
+                JobState::Cancelled => Ending::Cancelled,
+                JobState::Interrupted => Ending::Interrupted,
+                JobState::Queued | JobState::Scanning | JobState::Running | JobState::Paused => Ending::Ended,
+            },
+        }
+    }
+}
+
 fn attach(conn: Conn, id: &JobId, opts: &Opts) -> Result<()> {
     let view = progress::create_view(opts, 0)?;
     let Conn { mut reader, mut writer, next_req } = conn;
@@ -484,7 +501,7 @@ impl Follower {
             view.replay(&mut batch.into_iter());
             if let Some(end) = end {
                 before_end();
-                view.apply(self.last_t, &Event::End);
+                view.apply(self.last_t, &Event::End(end.ending()));
                 return Ok(end);
             }
         }
@@ -698,11 +715,11 @@ mod tests {
         assert_eq!(ended_state(&outcome), JobState::Completed);
         let mut want = d.history(&id);
         assert!(want.iter().any(|(_, e)| matches!(e, Event::FileEnd { .. })), "{want:?}");
-        want.push((want.last().unwrap().0, Event::End));
+        want.push((want.last().unwrap().0, Event::End(Ending::Completed)));
         // The end comes at the newest event's time, which may be a non-display event's.
         assert_eq!(shown.len(), want.len());
         assert_eq!(shown[..shown.len() - 1], want[..want.len() - 1]);
-        assert_eq!(shown.last().unwrap().1, Event::End);
+        assert_eq!(shown.last().unwrap().1, Event::End(Ending::Completed));
         assert_eq!(fs::read(dest.join("one")).unwrap().len(), 300_000);
     }
 
@@ -726,7 +743,7 @@ mod tests {
         assert_eq!(ended_state(&outcome), JobState::Completed);
         let want = d.history(&id);
         assert_eq!(shown[..shown.len() - 1], want[..]);
-        assert_eq!(shown.last().unwrap().1, Event::End);
+        assert_eq!(shown.last().unwrap().1, Event::End(Ending::Completed));
     }
 
     #[test]
@@ -737,8 +754,9 @@ mod tests {
         d.wait_for(&id, JobState::Paused);
         d.conn().call(Op::Cancel { job: id.clone() }).unwrap();
         d.wait_for(&id, JobState::Cancelled);
-        let (outcome, _) = follow(&d, &id, false);
+        let (outcome, shown) = follow(&d, &id, false);
         assert_eq!(ended_state(&outcome), JobState::Cancelled);
+        assert_eq!(shown.last().unwrap().1, Event::End(Ending::Cancelled));
     }
 
     #[test]
@@ -833,7 +851,7 @@ mod tests {
         let view = Recording::default();
         let outcome = Follower::new(id.clone(), next_req, false).run(&mut writer, &rx, &view, || {}).unwrap();
         assert_eq!(outcome, Outcome::Detached);
-        assert_eq!(view.0.into_inner().unwrap().last().unwrap().1, Event::End);
+        assert_eq!(view.0.into_inner().unwrap().last().unwrap().1, Event::End(Ending::Detached));
         drop(writer);
         assert_eq!(d.state(&id), JobState::Paused);
     }

@@ -35,7 +35,7 @@ use ratatui::{Terminal, TerminalOptions, Viewport};
 
 use libxcp::errors::Result;
 
-use crate::progress::{Event, PROGRESS_INTERVAL, View};
+use crate::progress::{Ending, Event, PROGRESS_INTERVAL, View};
 
 const FILL: Color = Color::Rgb(60, 190, 90);
 const ABOVE: Color = Color::Rgb(26, 54, 34);
@@ -105,6 +105,8 @@ struct State {
     shown_eta: Option<f64>,
     last_draw: Option<Instant>,
     finished: bool,
+    /// Why the job ended, once `finished`.
+    ending: Ending,
 }
 
 impl State {
@@ -127,6 +129,7 @@ impl State {
             shown_eta: None,
             last_draw: None,
             finished: false,
+            ending: Ending::Completed,
         }
     }
 
@@ -165,22 +168,50 @@ impl State {
                     self.recent.remove(0);
                 }
             }
-            Event::End => self.finish(),
+            Event::End(ending) => self.finish(*ending),
         }
     }
 
-    /// Marks the job finished: all bytes copied, the speed the average over the whole job.
-    fn finish(&mut self) {
+    /// Marks the job finished, the speed the average over the whole job. A completed job has
+    /// copied every byte; any other ending keeps the bytes copied so far.
+    fn finish(&mut self, ending: Ending) {
         if self.finished {
             return;
         }
         self.finished = true;
-        self.copied = self.total_bytes;
+        self.ending = ending;
+        if ending == Ending::Completed {
+            self.copied = self.total_bytes;
+            self.shown_eta = Some(0.0);
+        } else {
+            self.shown_eta = None;
+        }
         let elapsed = self.now.as_secs_f64();
         if elapsed > 0.0 {
-            self.speed = self.total_bytes as f64 / elapsed;
+            self.speed = self.copied as f64 / elapsed;
         }
-        self.shown_eta = Some(0.0);
+    }
+
+    /// The one-line summary of a finished job, its parts joined by `sep`.
+    fn summary(&self, sep: &str) -> String {
+        let secs = self.now.as_secs_f64();
+        let avg = human_rate(self.speed);
+        if self.ending == Ending::Completed {
+            format!(
+                "Copied {} in {} files{sep}{secs:.1}s{sep}{avg} average",
+                human_bytes(self.total_bytes as f64),
+                self.total_files,
+            )
+        } else {
+            format!(
+                "{} {} of {}{sep}{} of {} files{sep}{secs:.1}s{sep}{avg} average",
+                self.ending.stopped_at(),
+                human_bytes(self.copied as f64),
+                human_bytes(self.total_bytes as f64),
+                self.files_done,
+                self.total_files,
+            )
+        }
     }
 
     /// Fold the byte counter into a smoothed rate, and record it
@@ -393,18 +424,7 @@ fn draw(buf: &mut Buffer, area: Rect, st: &mut State, style: GraphStyle) {
     let w = area.width;
     let x0 = area.x;
 
-    let done_line = if st.finished {
-        let secs = st.now.as_secs_f64();
-        Some(format!(
-            "Copied {} in {} files · {:.1}s · {} average",
-            human_bytes(st.total_bytes as f64),
-            st.total_files,
-            secs,
-            human_rate(st.speed)
-        ))
-    } else {
-        None
-    };
+    let done_line = st.finished.then(|| st.summary(" · "));
 
     let files_line = if st.scan_done {
         format!(
@@ -577,13 +597,7 @@ impl GraphBar {
     /// Leaves the final frame on screen and gives the terminal back.
     fn finish(&self, st: &mut State) {
         let style = self.style;
-        let summary = format!(
-            "Copied {} in {} files, {:.1}s, {} average",
-            human_bytes(st.total_bytes as f64),
-            st.total_files,
-            st.now.as_secs_f64(),
-            human_rate(st.speed)
-        );
+        let summary = st.summary(", ");
 
         if let Ok(mut term) = self.term.lock() {
             if style.fullscreen() {
@@ -674,7 +688,7 @@ mod tests {
             let files_done = u64::from(bytes >= total / 2) + u64::from(bytes >= total);
             evs.push((ms(t), Event::Progress { bytes, total, files_done }));
         }
-        evs.push((ms(t + 10), Event::End));
+        evs.push((ms(t + 10), Event::End(Ending::Completed)));
         evs
     }
 
@@ -742,6 +756,31 @@ mod tests {
         let secs = evs.last().unwrap().0.as_secs_f64();
         assert!((st.speed - (100u64 << 20) as f64 / secs).abs() < 1.0);
         assert_eq!(st.shown_eta, Some(0.0));
+    }
+
+    #[test]
+    fn an_unfinished_end_keeps_the_bytes_copied() {
+        for ending in [Ending::Detached, Ending::Failed, Ending::Cancelled, Ending::Interrupted, Ending::Ended] {
+            let mut st = State::new();
+            st.apply(ms(5), &Event::ScanDone { files: 10, bytes: 1000 });
+            st.apply(ms(100), &Event::Progress { bytes: 100, total: 1000, files_done: 1 });
+            st.apply(ms(200), &Event::End(ending));
+            assert!(st.finished);
+            assert_eq!(st.copied, 100);
+            assert_eq!(st.progress(), 0.1);
+            assert_eq!(st.speed, 500.0);
+            assert_eq!(
+                st.summary(", "),
+                format!("{} 100 B of 1000 B, 1 of 10 files, 0.2s, 500 B/s average", ending.stopped_at())
+            );
+        }
+    }
+
+    #[test]
+    fn a_completed_end_shows_every_byte_copied() {
+        let st = run(&stream());
+        assert_eq!(st.copied, st.total_bytes);
+        assert_eq!(st.summary(", ").split(", ").next().unwrap(), "Copied 100.0 MB in 2 files");
     }
 
     #[test]
