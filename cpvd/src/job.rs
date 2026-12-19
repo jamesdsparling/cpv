@@ -69,6 +69,19 @@ struct Subscriber {
     lagged: Arc<AtomicBool>,
 }
 
+/// Sends `ev` to every subscriber, dropping those whose queue is full or whose end is gone.
+fn broadcast(id: &JobId, subscribers: &mut Vec<Subscriber>, ev: &Event) {
+    subscribers.retain(|s| match s.tx.try_send(ev.clone()) {
+        Ok(()) => true,
+        Err(cbc::TrySendError::Full(_)) => {
+            warn!("Job {id}: dropping a subscriber {SUBSCRIBER_QUEUE} events behind");
+            s.lagged.store(true, Ordering::Release);
+            false
+        }
+        Err(cbc::TrySendError::Disconnected(_)) => false,
+    });
+}
+
 /// What [`Job::subscribe`] hands the connection: replay the history file up to `upto`
 /// (everything when `None`), then follow `live` if there is one.
 pub struct Subscription {
@@ -180,7 +193,9 @@ impl Job {
     }
 
     /// Ends a job that never ran or whose run is over: records the final state, compresses the
-    /// history and ends every subscription.
+    /// history and ends every subscription. Subscribers get the final `state` event only once
+    /// the history is compressed and the summary written, so a client that stops at that event
+    /// finds the job directory complete.
     pub fn finish(&self, state: JobState) {
         debug_assert!(state.is_ended() && state != JobState::Interrupted);
         let mut inner = self.lock();
@@ -193,13 +208,14 @@ impl Job {
         Self::stop_clock(&mut inner);
         inner.summary.speed = None;
         inner.summary.eta = None;
-        self.set_state_locked(&mut inner, state);
-        inner.subscribers.clear();
+        let mut subscribers = std::mem::take(&mut inner.subscribers);
+        let last = self.set_state_locked(&mut inner, state);
         if let Some(w) = inner.writer.take()
             && let Err(e) = w.finish()
         {
             error!("Job {}: cannot compress history: {e}", self.id);
         }
+        broadcast(&self.id, &mut subscribers, &last);
     }
 
     fn reopen_locked(&self, inner: &mut Inner) -> io::Result<()> {
@@ -276,7 +292,7 @@ impl Job {
     }
 
     /// Numbers, times, records and broadcasts one event.
-    fn emit(&self, inner: &mut Inner, kind: EventKind) {
+    fn emit(&self, inner: &mut Inner, kind: EventKind) -> Event {
         apply(&mut inner.summary, &kind);
         let ev = Event::new(inner.next_seq, Self::now_t(inner), kind);
         inner.next_seq += 1;
@@ -285,19 +301,12 @@ impl Job {
         {
             error!("Job {}: cannot write history: {e}", self.id);
         }
-        let id = &self.id;
-        inner.subscribers.retain(|s| match s.tx.try_send(ev.clone()) {
-            Ok(()) => true,
-            Err(cbc::TrySendError::Full(_)) => {
-                warn!("Job {id}: dropping a subscriber {SUBSCRIBER_QUEUE} events behind");
-                s.lagged.store(true, Ordering::Release);
-                false
-            }
-            Err(cbc::TrySendError::Disconnected(_)) => false,
-        });
+        broadcast(&self.id, &mut inner.subscribers, &ev);
+        ev
     }
 
-    fn set_state_locked(&self, inner: &mut Inner, state: JobState) {
+    /// Records a state change: the `state` event, the flushed history and `job.json`.
+    fn set_state_locked(&self, inner: &mut Inner, state: JobState) -> Event {
         let now = time::rfc3339(time::now_secs());
         match state {
             JobState::Running | JobState::Scanning | JobState::Paused
@@ -309,7 +318,7 @@ impl Job {
             s if s.is_ended() => inner.summary.ended = Some(now),
             _ => {}
         }
-        self.emit(inner, EventKind::State { state });
+        let ev = self.emit(inner, EventKind::State { state });
         if let Some(w) = inner.writer.as_mut()
             && let Err(e) = w.flush()
         {
@@ -318,6 +327,7 @@ impl Job {
         if let Err(e) = self.store.write_summary(&inner.summary) {
             error!("Job {}: cannot write summary: {e}", self.id);
         }
+        ev
     }
 
     pub(crate) fn begin_run(&self, control: JobControl, paused: bool) {
@@ -855,5 +865,35 @@ mod tests {
         assert!(slow.rx.recv().is_err(), "dropped by the job");
         assert_eq!(job.lock().subscribers.len(), 1);
         assert_eq!(job.state(), JobState::Running);
+    }
+
+    /// A subscriber that sees the final `state` event finds the history compressed and the
+    /// summary written: it may look at the job directory as soon as the event arrives.
+    #[test]
+    fn final_event_follows_compressed_history() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        for n in 1..=20 {
+            let job = Job::create(&store, JobId::new(20261219, n), test_spec(), 0).unwrap();
+            job.begin_run(JobControl::new(), false);
+            let live = job.subscribe().unwrap().live.unwrap();
+            let finisher = {
+                let job = job.clone();
+                thread::spawn(move || job.finish(JobState::Completed))
+            };
+            let dir = store.job_dir(&job.id);
+            loop {
+                let ev = live.rx.recv().expect("the final event");
+                if ev.kind == (EventKind::State { state: JobState::Completed }) {
+                    break;
+                }
+            }
+            assert!(dir.join("events.jsonl.gz").exists(), "job {n}: history not compressed yet");
+            assert!(!dir.join("events.jsonl").exists(), "job {n}: plain history still there");
+            let saved: JobSummary =
+                serde_json::from_slice(&std::fs::read(dir.join("job.json")).unwrap()).unwrap();
+            assert_eq!(saved.state, JobState::Completed);
+            finisher.join().unwrap();
+        }
     }
 }
