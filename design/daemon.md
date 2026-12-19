@@ -114,6 +114,12 @@ behind is dropped: its stream ends with an error reply for the subscribe's `req`
 (`subscriber too slow: subscribe again with from_seq N`), and the connection takes requests again.
 A client that stops reading for 30 s is disconnected.
 
+A connection's requests are handled one at a time, in the order sent, and each is answered before the
+next is read. A client may pipeline requests (send several before reading). A request sent after
+`subscribe` is answered only after that stream ends: after its last event, or after the too-slow error
+reply. A client can therefore find the end of a replay by sending e.g. `list` right after `subscribe`
+(`cpv attach` does). To watch a stream while making other requests, use a second connection.
+
 ### Event format (also the on-disk history)
 
 One event per line, each with a sequence number and a time in milliseconds since the job started,

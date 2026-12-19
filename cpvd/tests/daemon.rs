@@ -267,6 +267,37 @@ fn subscribe_from_seq_replays_the_rest() {
 }
 
 #[test]
+fn a_request_pipelined_after_subscribe_is_answered_after_the_stream() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+    let id = c.start(spec(&[&src], &tmp.path().join("dest")));
+    c.wait_state(&id, JobState::Completed);
+    let history: Vec<Event> = HistoryReader::open(&job_dir(tmp.path(), &id)).unwrap().map(Result::unwrap).collect();
+
+    // Both requests in one write, before reading anything: `cpv attach` relies on this order.
+    let sub = cpv_proto::encode(&Request::new(1, Op::Subscribe { job: id.clone(), from_seq: 0 })).unwrap();
+    let list = cpv_proto::encode(&Request::new(2, Op::List { all: true })).unwrap();
+    c.w.write_all(format!("{sub}\n{list}\n").as_bytes()).unwrap();
+
+    match c.read() {
+        Incoming::Reply(r) => assert!(r.ok && r.req == Some(1), "subscribe reply {r:?}"),
+        Incoming::Event(e) => panic!("event before the subscribe reply: {e:?}"),
+    }
+    let mut events = Vec::new();
+    let reply = loop {
+        match c.read() {
+            Incoming::Event(ev) => events.push(ev),
+            Incoming::Reply(r) => break r,
+        }
+    };
+    assert_eq!(events, history, "the whole stream comes before the list reply");
+    assert_eq!(reply.req, Some(2));
+    assert_eq!(reply.jobs.unwrap().len(), 1);
+}
+
+#[test]
 fn bad_requests_are_refused() {
     let tmp = TempDir::new().unwrap();
     let src = source_tree(tmp.path(), "src");

@@ -118,6 +118,8 @@ fn handle_conn(daemon: &Arc<Daemon>, stream: UnixStream) {
     }
 }
 
+/// Handles a connection's requests one at a time, in order: a request sent after `subscribe` is
+/// read only once that stream ended. The protocol promises this (design/daemon.md, wire protocol).
 fn conn_loop(
     daemon: &Arc<Daemon>,
     reader: impl BufRead,
