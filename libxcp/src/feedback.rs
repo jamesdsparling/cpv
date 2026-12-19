@@ -52,8 +52,10 @@ pub enum StatusUpdate {
     /// source path, as in `FileStart`; its bytes are not counted in
     /// `Size` or `ScanDone`.
     Skipped { path: PathBuf, reason: SkipReason },
-    /// An error during a copy operation.
-    Error(XcpError)
+    /// An error during a copy operation. `path` is the source path the
+    /// error concerns, as in `FileStart`, or `None` for an error not
+    /// tied to one file (the tree walk, a worker that died).
+    Error { path: Option<PathBuf>, err: XcpError },
 }
 
 /// Why a source was skipped; see [StatusUpdate::Skipped].

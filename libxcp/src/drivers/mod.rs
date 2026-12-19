@@ -135,27 +135,27 @@ impl Failures {
     pub(crate) fn record(&self, path: &Path, err: &dyn Display, updates: &Arc<dyn StatusUpdater>) -> Result<()> {
         self.count.fetch_add(1, Ordering::Relaxed);
         error!("Error copying {path:?}: {err}; continuing.");
-        updates.send(StatusUpdate::Error(XcpError::CopyError(format!("{}: {err}", path.display()))))
+        send_error(Some(path), err, updates)
     }
 
-    /// In keep-going mode, record `err` for `path` and return `Ok` so
-    /// the caller goes on with the next file. Otherwise, and for errors
-    /// that stop any copy (a cancel, [Conflict::Abort], a full disk),
-    /// return `err`. A full disk is reported and stops the other
-    /// workers too.
+    /// Handle the error `err` of the file `path`. In keep-going mode
+    /// record it and return `Ok` so the caller goes on with the next
+    /// file. Otherwise, and for errors that stop any copy
+    /// ([Conflict::Abort], a full disk), report it and return it; a full
+    /// disk also stops the other workers. A cancel is returned as it is.
     pub(crate) fn go_on(&self, path: &Path, err: anyhow::Error, updates: &Arc<dyn StatusUpdater>) -> Result<()> {
-        if !self.keep_going {
+        if is_cancelled_error(&err) {
             return Err(err);
         }
-        if stops_copy(&err) {
-            if is_disk_full(err.chain()) {
-                self.stopped.store(true, Ordering::Relaxed);
-                error!("Error copying {path:?}: {err}; disk full, stopping.");
-                updates.send(StatusUpdate::Error(XcpError::CopyError(format!("{}: {err}", path.display()))))?;
-            }
-            return Err(err);
+        if self.keep_going && !stops_copy(&err) {
+            return self.record(path, &err, updates);
         }
-        self.record(path, &err, updates)
+        if self.keep_going && is_disk_full(err.chain()) {
+            self.stopped.store(true, Ordering::Relaxed);
+        }
+        error!("Error copying {path:?}: {err}; stopping.");
+        send_error(Some(path), &err, updates)?;
+        Err(err)
     }
 
     /// The copy's result once all files are done: [XcpError::FilesFailed]
@@ -166,6 +166,25 @@ impl Failures {
             n => Err(XcpError::FilesFailed(n).into()),
         }
     }
+}
+
+/// Send `err` as a [StatusUpdate::Error] for `path`.
+pub(crate) fn send_error(path: Option<&Path>, err: &dyn Display, updates: &Arc<dyn StatusUpdater>) -> Result<()> {
+    let err = XcpError::CopyError(err.to_string());
+    updates.send(StatusUpdate::Error { path: path.map(Path::to_path_buf), err })
+}
+
+/// Report an error of the tree walk, which is not sent as it happens,
+/// before the driver returns it. A cancel is not an error, and an
+/// [XcpError::EarlyShutdown] was reported by the walker itself.
+pub(crate) fn report_walk_error(r: Result<()>, updates: &Arc<dyn StatusUpdater>) -> Result<()> {
+    if let Err(e) = &r
+        && !is_cancelled_error(e)
+        && !matches!(e.downcast_ref::<XcpError>(), Some(XcpError::EarlyShutdown(_)))
+    {
+        send_error(None, e, updates)?;
+    }
+    r
 }
 
 /// Errors that stop the copy even in keep-going mode.
@@ -229,16 +248,22 @@ mod tests {
         io::Error::from_raw_os_error(code).into()
     }
 
-    /// Keeps the `Error` updates.
-    struct Errors(std::sync::Mutex<Vec<String>>);
+    /// Keeps the `Error` updates: path and message.
+    struct Errors(std::sync::Mutex<Vec<(Option<PathBuf>, String)>>);
 
     impl StatusUpdater for Errors {
         fn send(&self, update: StatusUpdate) -> Result<()> {
-            if let StatusUpdate::Error(e) = update {
-                self.0.lock().unwrap().push(e.to_string());
+            if let StatusUpdate::Error { path, err } = update {
+                self.0.lock().unwrap().push((path, err.to_string()));
             }
             Ok(())
         }
+    }
+
+    fn errors() -> (Arc<Errors>, Arc<dyn StatusUpdater>) {
+        let errors = Arc::new(Errors(std::sync::Mutex::new(Vec::new())));
+        let updates: Arc<dyn StatusUpdater> = errors.clone();
+        (errors, updates)
     }
 
     #[test]
@@ -256,8 +281,7 @@ mod tests {
     #[test]
     fn keep_going_stops_on_full_disk() {
         let failures = Failures::new(&Config { keep_going: true, ..Config::default() });
-        let errors = Arc::new(Errors(std::sync::Mutex::new(Vec::new())));
-        let updates: Arc<dyn StatusUpdater> = errors.clone();
+        let (errors, updates) = errors();
 
         assert!(failures.go_on(Path::new("a"), os_error(EACCES), &updates).is_ok());
         assert!(!failures.stopped());
@@ -266,7 +290,38 @@ mod tests {
         assert!(failures.stopped());
         let errors = errors.0.lock().unwrap();
         assert_eq!(errors.len(), 2);
-        assert!(errors[1].starts_with("Error during copy: b: "), "{}", errors[1]);
+        assert_eq!(errors[1].0.as_deref(), Some(Path::new("b")));
+        assert!(errors[1].1.starts_with("Error during copy: No space left"), "{}", errors[1].1);
+    }
+
+    // An error that stops the copy is reported, with its path, in either
+    // mode; a cancel is not reported.
+    #[test]
+    fn stopping_errors_are_reported() {
+        for keep_going in [false, true] {
+            let failures = Failures::new(&Config { keep_going, ..Config::default() });
+            let (errors, updates) = errors();
+            let exists = XcpError::DestinationExists("exists", PathBuf::from("t")).into();
+            assert!(failures.go_on(Path::new("a"), exists, &updates).is_err());
+            assert!(failures.go_on(Path::new("b"), XcpError::Cancelled.into(), &updates).is_err());
+            let errors = errors.0.lock().unwrap();
+            assert_eq!(errors.len(), 1, "keep_going {keep_going}: {errors:?}");
+            assert_eq!(errors[0].0.as_deref(), Some(Path::new("a")));
+        }
+    }
+
+    // A walk error is reported without a path; a cancel or an early
+    // shutdown (reported by the walker) is not.
+    #[test]
+    fn walk_errors_are_reported() {
+        let (errors, updates) = errors();
+        assert!(report_walk_error(Err(os_error(EACCES)), &updates).is_err());
+        assert!(report_walk_error(Err(XcpError::Cancelled.into()), &updates).is_err());
+        assert!(report_walk_error(Err(XcpError::EarlyShutdown("x").into()), &updates).is_err());
+        assert!(report_walk_error(Ok(()), &updates).is_ok());
+        let errors = errors.0.lock().unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].0, None);
     }
 
     #[test]

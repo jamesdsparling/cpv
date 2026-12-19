@@ -51,7 +51,7 @@ impl StatusUpdater for ControlUpdater {
                     self.control.cancel();
                 }
             }
-            StatusUpdate::Error(e) => panic!("unexpected error event: {e}"),
+            StatusUpdate::Error { err, .. } => panic!("unexpected error event: {err}"),
             _ => {}
         }
         Ok(())

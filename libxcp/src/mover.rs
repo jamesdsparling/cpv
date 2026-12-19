@@ -92,9 +92,9 @@ impl StatusUpdater for MoveUpdater {
                 self.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone());
                 StatusUpdate::Skipped { path, reason: SkipReason::Exists }
             }
-            StatusUpdate::Error(e) => {
+            StatusUpdate::Error { path, err } => {
                 self.errors.fetch_add(1, Ordering::Relaxed);
-                StatusUpdate::Error(e)
+                StatusUpdate::Error { path, err }
             }
             other => other,
         };
@@ -286,7 +286,7 @@ fn delete_source(
             remove_file(&epath)?;
         } else {
             warn!("Verification of {from:?} -> {target:?} failed; keeping the source");
-            stats.send(StatusUpdate::Error(XcpError::VerifyFailed(from.clone())))?;
+            stats.send(StatusUpdate::Error { path: Some(from.clone()), err: XcpError::VerifyFailed(from.clone()) })?;
             first_failed.get_or_insert(from);
         }
     }
@@ -402,7 +402,7 @@ mod tests {
                     "FileEnd".to_string()
                 }
                 StatusUpdate::Skipped { .. } => "Skipped".to_string(),
-                StatusUpdate::Error(e) => format!("Error: {e}"),
+                StatusUpdate::Error { err, .. } => format!("Error: {err}"),
             };
             self.events.lock().unwrap().push(ev);
             Ok(())

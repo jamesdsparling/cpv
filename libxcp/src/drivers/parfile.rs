@@ -18,7 +18,7 @@
 //! modern NVME devices, but can bottleneck on larger files.
 
 use crossbeam_channel as cbc;
-use log::{debug, error, info};
+use log::{debug, info};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use crate::config::Config;
 use crate::control::{is_cancelled_error, JobControl};
-use crate::drivers::{collect_join, copy_special, CopyDriver, Failures};
+use crate::drivers::{collect_join, copy_special, report_walk_error, CopyDriver, Failures};
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
 use crate::operations::{replace_link_target, CopyHandle, Operation, tree_walker};
@@ -87,7 +87,8 @@ impl CopyDriver for Driver {
         let mut cancelled = false;
         // Join every thread before returning, so no worker is still
         // writing after copy() returns; report the first error.
-        let mut first_err = collect_join(walk_worker.join(), "Error walking copy tree", &control, &mut cancelled).err();
+        let walked = collect_join(walk_worker.join(), "Error walking copy tree", &control, &mut cancelled);
+        let mut first_err = report_walk_error(walked, &stats).err();
         for handle in joins {
             let r = collect_join(handle.join(), "Error during copy operation", &control, &mut cancelled);
             if let Err(e) = r {
@@ -147,11 +148,6 @@ fn copy_worker(
                         info!("Worker[{:?}]: Cancelled during {:?}", thread::current().id(), from);
                         return Err(e)
                     }
-                    if !failures.keep_going() {
-                        updates.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
-                        error!("Error copying: {from:?} -> {to:?}; aborting.");
-                        return Err(e)
-                    }
                     failures.go_on(&from, e, &updates)?;
                 }
             }
@@ -163,13 +159,7 @@ fn copy_worker(
                     continue;
                 }
                 if let Err(e) = symlink(&from, &to) {
-                    if failures.keep_going() {
-                        failures.go_on(&from, e.into(), &updates)?;
-                        continue;
-                    }
-                    updates.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
-                    error!("Error symlinking: {from:?} -> {to:?}; aborting.");
-                    return Err(e.into())
+                    failures.go_on(&from, e.into(), &updates)?;
                 }
             }
 
@@ -215,7 +205,7 @@ mod tests {
         fn send(&self, update: StatusUpdate) -> Result<()> {
             match update {
                 StatusUpdate::FileStart { .. } => *self.starts.lock().unwrap() += 1,
-                StatusUpdate::Error(_) => *self.errors.lock().unwrap() += 1,
+                StatusUpdate::Error { .. } => *self.errors.lock().unwrap() += 1,
                 StatusUpdate::Copied(_) => return Err(std::io::Error::from_raw_os_error(28).into()),
                 _ => {}
             }
@@ -315,7 +305,7 @@ mod tests {
 
         fs::set_permissions(&rodir, Permissions::from_mode(0o755)).unwrap();
         assert!(r.is_err(), "symlink into a read-only directory should fail the copy");
-        assert!(updates.0.lock().unwrap().iter().any(|u| matches!(u, StatusUpdate::Error(_))),
+        assert!(updates.0.lock().unwrap().iter().any(|u| matches!(u, StatusUpdate::Error { .. })),
                 "no StatusUpdate::Error sent");
         assert!(dest.symlink_metadata().is_err());
     }

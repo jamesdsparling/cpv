@@ -135,7 +135,7 @@ fn skip_keeps_existing_and_merges_dirs() {
         assert_eq!(fs::read_to_string(t.out.join("c")).unwrap(), "only in source");
         // Skipped files are left out of the totals.
         assert_eq!(scan_done(&events), (1, "only in source".len() as u64));
-        assert!(!events.iter().any(|e| matches!(e, StatusUpdate::Error(_))));
+        assert!(!events.iter().any(|e| matches!(e, StatusUpdate::Error { .. })));
     }
 }
 
@@ -293,7 +293,7 @@ fn abort_stops_at_first_existing() {
         let (r, events) = run(drv, Conflict::Abort, &t.src, &t.dest);
         let err = r.unwrap_err();
         assert!(matches!(err.downcast_ref::<XcpError>(), Some(XcpError::EarlyShutdown(_))), "{err}");
-        assert!(events.iter().any(|e| matches!(e, StatusUpdate::Error(XcpError::DestinationExists(..)))));
+        assert!(events.iter().any(|e| matches!(e, StatusUpdate::Error { path: Some(_), err: XcpError::DestinationExists(..) })));
         assert!(skipped(&events).is_empty());
         assert_eq!(fs::read_to_string(t.out.join("a")).unwrap(), "old a");
     }

@@ -34,7 +34,7 @@ use blocking_threadpool::{Builder, ThreadPool};
 
 use crate::config::Config;
 use crate::control::JobControl;
-use crate::drivers::{collect_join, copy_special, is_disk_full, CopyDriver, Failures};
+use crate::drivers::{collect_join, copy_special, is_disk_full, report_walk_error, send_error, CopyDriver, Failures};
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
 use crate::operations::{replace_link_target, CopyHandle, Operation, tree_walker};
@@ -109,7 +109,8 @@ impl CopyDriver for Driver {
         };
 
         let mut cancelled = false;
-        collect_join(walk_worker.join(), "Error walking copy tree", &control, &mut cancelled)?;
+        let walked = collect_join(walk_worker.join(), "Error walking copy tree", &control, &mut cancelled);
+        report_walk_error(walked, &stats)?;
         collect_join(dispatcher.join(), "Error dispatching copy operation", &control, &mut cancelled)?;
 
         if cancelled {
@@ -285,7 +286,7 @@ fn block_failed(harc: &BlockFile, fail: &BlockFailure, e: &libfs::Error, stat_tx
     } else {
         error!("Error copying: aborting.");
         record_failure(fail, e.to_string());
-        stat_tx.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))
+        send_error(Some(&harc.end.path), e, stat_tx)
     }
 }
 
@@ -403,11 +404,6 @@ fn dispatch_worker(
                     stats.send(StatusUpdate::FileStart { path: from.clone(), size })?;
                     let r = queue_file_blocks(&from, &to, size, &copy_pool, stats, &config, &control, &failure);
                     if let Err(e) = r {
-                        if !failure.files.keep_going() {
-                            stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
-                            error!("Dispatcher: Error copying {from:?} -> {to:?}.");
-                            return Err(e)
-                        }
                         failure.files.go_on(&from, e, stats)?;
                     }
                 }
@@ -421,13 +417,7 @@ fn dispatch_worker(
                     }
                     let r = symlink(&from, &to);
                     if let Err(e) = r {
-                        if failure.files.keep_going() {
-                            failure.files.go_on(&from, e.into(), stats)?;
-                            continue;
-                        }
-                        stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
-                        error!("Error symlinking: {from:?} -> {to:?}; aborting.");
-                        return Err(e.into())
+                        failure.files.go_on(&from, e.into(), stats)?;
                     }
                 }
 
@@ -529,8 +519,8 @@ mod tests {
 
     impl StatusUpdater for Errors {
         fn send(&self, update: StatusUpdate) -> Result<()> {
-            if let StatusUpdate::Error(e) = update {
-                self.0.lock().unwrap().push(e.to_string());
+            if let StatusUpdate::Error { err, .. } = update {
+                self.0.lock().unwrap().push(err.to_string());
             }
             Ok(())
         }

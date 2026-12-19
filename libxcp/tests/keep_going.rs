@@ -12,14 +12,14 @@ use libxcp::errors::{Result, XcpError};
 use libxcp::feedback::{StatusUpdate, StatusUpdater};
 use tempfile::TempDir;
 
-/// Keeps the error messages.
+/// Keeps the errors: path and message.
 #[derive(Default)]
-struct Errors(Mutex<Vec<String>>);
+struct Errors(Mutex<Vec<(Option<PathBuf>, String)>>);
 
 impl StatusUpdater for Errors {
     fn send(&self, update: StatusUpdate) -> Result<()> {
-        if let StatusUpdate::Error(e) = update {
-            self.0.lock().unwrap().push(e.to_string());
+        if let StatusUpdate::Error { path, err } = update {
+            self.0.lock().unwrap().push((path, err.to_string()));
         }
         Ok(())
     }
@@ -74,8 +74,8 @@ fn unreadable_file_is_reported_and_others_copied() {
         assert!(!dest.join("b").exists(), "{driver:?}: failed file left at destination");
         let errors = errors.0.lock().unwrap();
         assert_eq!(errors.len(), 1, "{driver:?}: errors reported: {errors:?}");
-        assert!(errors[0].contains(&*src.join("b").to_string_lossy()),
-                "{driver:?}: error does not name the file: {}", errors[0]);
+        assert_eq!(errors[0].0, Some(src.join("b")), "{driver:?}: error does not name the file");
+        assert!(errors[0].1.contains("Permission denied"), "{driver:?}: {}", errors[0].1);
     }
 }
 
@@ -104,11 +104,15 @@ fn default_still_stops_on_error() {
         let Some(src) = tree_with_unreadable(dir.path()) else { return };
         let dest = dir.path().join("dest");
 
+        let errors = Arc::new(Errors::default());
         let r = load_driver(driver, &config(false)).unwrap()
-            .copy(vec![src], &dest, Arc::new(Errors::default()));
+            .copy(vec![src.clone()], &dest, errors.clone());
 
         let err = r.expect_err("an unreadable file fails the copy");
         assert!(!matches!(err.downcast_ref::<XcpError>(), Some(XcpError::FilesFailed(_))),
                 "{driver:?}: keep-going result without keep_going");
+        let errors = errors.0.lock().unwrap();
+        assert_eq!(errors.first().map(|e| e.0.clone()), Some(Some(src.join("b"))),
+                   "{driver:?}: error does not name the file: {errors:?}");
     }
 }

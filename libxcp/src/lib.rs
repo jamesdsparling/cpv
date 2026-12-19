@@ -72,8 +72,8 @@
 //!             StatusUpdate::Skipped { path, reason } => {
 //!                 println!("Skipped {:?} ({:?})", path, reason);
 //!             },
-//!             StatusUpdate::Error(e) => {
-//!                 panic!("Error during copy: {}", e);
+//!             StatusUpdate::Error { path, err } => {
+//!                 panic!("Error during copy of {:?}: {}", path, err);
 //!             }
 //!         }
 //!     }
@@ -154,9 +154,9 @@ mod tests {
                 StatusUpdate::Skipped { path, reason } => {
                     println!("Skipped {path:?} ({reason:?})");
                 },
-                StatusUpdate::Error(e) => {
-                    println!("Error during copy: {e}");
-                    return Err(e.into());
+                StatusUpdate::Error { path, err } => {
+                    println!("Error during copy of {path:?}: {err}");
+                    return Err(err.into());
                 }
             }
         }

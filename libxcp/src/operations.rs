@@ -262,8 +262,10 @@ pub fn tree_walker(
                 }
             } else if config.conflict_for(&from) == Conflict::Abort && target.exists() {
                 let msg = "Destination file exists and --no-clobber is set.";
-                stats.send(StatusUpdate::Error(
-                    XcpError::DestinationExists(msg, target)))?;
+                stats.send(StatusUpdate::Error {
+                    path: Some(from),
+                    err: XcpError::DestinationExists(msg, target),
+                })?;
                 return Err(XcpError::EarlyShutdown(msg).into());
             }
 

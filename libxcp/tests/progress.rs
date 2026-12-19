@@ -26,7 +26,7 @@ impl StatusUpdater for CountingUpdater {
             StatusUpdate::Copied(n) => {
                 self.copied.fetch_add(n, Ordering::SeqCst);
             }
-            StatusUpdate::Error(e) => panic!("unexpected error event: {e}"),
+            StatusUpdate::Error { err, .. } => panic!("unexpected error event: {err}"),
             _ => {}
         }
         Ok(())

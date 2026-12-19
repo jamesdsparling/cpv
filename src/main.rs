@@ -163,10 +163,12 @@ fn main() -> Result<()> {
             StatusUpdate::FileStart { path, size } => pb.file_start(&path, size),
             StatusUpdate::FileEnd { path, size, elapsed } => pb.file_end(&path, size, elapsed),
             StatusUpdate::Skipped { path, reason } => info!("Skipped {path:?} ({reason:?})"),
-            StatusUpdate::Error(e) => {
-                // FIXME: Optional continue?
-                error!("Received error: {e}");
-                return Err(e.into());
+            StatusUpdate::Error { path, err } => {
+                match path {
+                    Some(path) => error!("{}: {err}", path.display()),
+                    None => error!("{err}"),
+                }
+                return Err(err.into());
             }
         }
     }
