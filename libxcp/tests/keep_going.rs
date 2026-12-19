@@ -6,10 +6,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use libxcp::config::{Config, Reflink};
+use libxcp::config::{Config, Reflink, Verify};
+use libxcp::control::JobControl;
 use libxcp::drivers::{load_driver, Drivers};
 use libxcp::errors::{Result, XcpError};
 use libxcp::feedback::{StatusUpdate, StatusUpdater};
+use libxcp::mover::move_with_control;
 use tempfile::TempDir;
 
 /// Keeps the errors: path and message.
@@ -265,5 +267,62 @@ fn uncreatable_target_dir_is_reported_with_its_contents_skipped() {
         let errors = errors.0.lock().unwrap();
         assert_eq!(errors.len(), 1, "{driver:?}: its contents are not tried: {errors:?}");
         assert_eq!(errors[0].0, Some(src.join("b")), "{driver:?}");
+    }
+}
+
+/// A source tree `src/{a, l -> /some/link/text}` and a destination
+/// where a non-empty directory `dest/src/l` takes the link's name, so
+/// the link cannot be made (#40).
+fn tree_with_blocked_link(dir: &Path) -> (PathBuf, PathBuf) {
+    let src = dir.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a"), b"aaaa").unwrap();
+    std::os::unix::fs::symlink("/some/link/text", src.join("l")).unwrap();
+    let dest = dir.join("dest");
+    fs::create_dir_all(dest.join("src/l")).unwrap();
+    fs::write(dest.join("src/l/x"), b"in the way").unwrap();
+    (src, dest)
+}
+
+#[test]
+fn uncreatable_link_is_reported_under_its_path() {
+    for driver in drivers() {
+        let dir = TempDir::new().unwrap();
+        let (src, dest) = tree_with_blocked_link(dir.path());
+
+        let errors = Arc::new(Errors::default());
+        let r = load_driver(driver, &config(true)).unwrap()
+            .copy(vec![src.clone()], &dest, errors.clone());
+
+        let err = r.expect_err("a failed link fails the result");
+        assert!(matches!(err.downcast_ref::<XcpError>(), Some(XcpError::FilesFailed(1))),
+                "{driver:?}: expected FilesFailed(1), got {err}");
+        assert_eq!(fs::read(dest.join("src/a")).unwrap(), b"aaaa", "{driver:?}");
+        let errors = errors.0.lock().unwrap();
+        assert_eq!(errors.len(), 1, "{driver:?}: {errors:?}");
+        assert_eq!(errors[0].0, Some(src.join("l")), "{driver:?}");
+    }
+}
+
+#[test]
+fn move_keeps_an_uncreatable_link() {
+    for driver in drivers() {
+        let dir = TempDir::new().unwrap();
+        let (src, dest) = tree_with_blocked_link(dir.path());
+
+        let config = config(true);
+        let errors = Arc::new(Errors::default());
+        let r = move_with_control(&*load_driver(driver, &config).unwrap(), &config, vec![src.clone()],
+                                  &dest, errors.clone(), JobControl::new(), Verify::Size);
+
+        let err = r.expect_err("a failed link fails the move");
+        assert!(matches!(err.downcast_ref::<XcpError>(), Some(XcpError::FilesFailed(1))),
+                "{driver:?}: expected FilesFailed(1), got {err}");
+        let errors = errors.0.lock().unwrap();
+        assert_eq!(errors.len(), 1, "{driver:?}: one error, no VerifyFailed: {errors:?}");
+        assert_eq!(errors[0].0, Some(src.join("l")), "{driver:?}");
+        assert!(!src.join("a").exists(), "{driver:?}: the copied file is deleted");
+        assert!(src.join("l").symlink_metadata().is_ok(), "{driver:?}: the link is kept");
+        assert_eq!(fs::read(dest.join("src/a")).unwrap(), b"aaaa", "{driver:?}");
     }
 }
