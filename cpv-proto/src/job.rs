@@ -216,6 +216,26 @@ impl JobState {
             JobState::Completed | JobState::Failed | JobState::Cancelled | JobState::Interrupted
         )
     }
+
+    /// The state's name on the wire (its serde name), also the one shown to people.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobState::Queued => "queued",
+            JobState::Scanning => "scanning",
+            JobState::Running => "running",
+            JobState::Paused => "paused",
+            JobState::Completed => "completed",
+            JobState::Failed => "failed",
+            JobState::Cancelled => "cancelled",
+            JobState::Interrupted => "interrupted",
+        }
+    }
+}
+
+impl fmt::Display for JobState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.as_str())
+    }
 }
 
 /// One job as `list` reports it and as `job.json` stores it.
@@ -256,6 +276,16 @@ pub struct JobSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_state_names_match_serde() {
+        use JobState::*;
+        for state in [Queued, Scanning, Running, Paused, Completed, Failed, Cancelled, Interrupted] {
+            assert_eq!(serde_json::to_string(&state).unwrap(), format!("\"{}\"", state.as_str()));
+            assert_eq!(state.to_string(), state.as_str());
+            assert_eq!(format!("{state:<12}|"), format!("{:<12}|", state.as_str()));
+        }
+    }
 
     #[test]
     fn job_id_format_and_parts() {

@@ -258,7 +258,7 @@ fn job_line(j: &JobSummary) -> String {
     let mut line = format!(
         "{:<14} {:<11} {:>5} {:>12} {:>8}  {} {} -> {}",
         j.id.as_str(),
-        state_name(j.state),
+        j.state,
         done,
         speed,
         eta,
@@ -270,19 +270,6 @@ fn job_line(j: &JobSummary) -> String {
         line.push_str(&format!(" ({} errors)", j.errors));
     }
     line
-}
-
-fn state_name(s: JobState) -> &'static str {
-    match s {
-        JobState::Queued => "queued",
-        JobState::Scanning => "scanning",
-        JobState::Running => "running",
-        JobState::Paused => "paused",
-        JobState::Completed => "completed",
-        JobState::Failed => "failed",
-        JobState::Cancelled => "cancelled",
-        JobState::Interrupted => "interrupted",
-    }
 }
 
 /// The newest job that is running (or scanning, paused or queued), for `attach` without an id.
@@ -376,7 +363,7 @@ fn attach(conn: Conn, id: &JobId, opts: &Opts) -> Result<()> {
                 eprintln!("Job {id} has ended.");
                 return Ok(());
             };
-            let mut msg = format!("Job {id} {}", state_name(s.state));
+            let mut msg = format!("Job {id} {}", s.state);
             if s.skipped > 0 {
                 msg.push_str(&format!(", {} skipped", s.skipped));
             }

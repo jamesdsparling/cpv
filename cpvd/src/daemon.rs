@@ -25,7 +25,8 @@ use std::time::Duration;
 use cpv_proto::{JobId, JobSpec, JobState, JobSummary};
 use log::{error, info, warn};
 
-use crate::job::{self, Job, Subscription, state_name};
+use crate::job::{Job, Subscription};
+use crate::run;
 use crate::store::Store;
 use crate::time;
 
@@ -69,7 +70,7 @@ impl Daemon {
             let job = Job::load(&store, summary.clone(), device_of(&summary.spec.dest));
             match state {
                 JobState::Running | JobState::Scanning | JobState::Paused => {
-                    info!("Job {id} was {} when the daemon stopped: interrupted", state_name(state));
+                    info!("Job {id} was {} when the daemon stopped: interrupted", state);
                     if let Err(e) = job.mark_interrupted() {
                         error!("Job {id}: cannot record the interruption: {e}");
                     }
@@ -126,7 +127,7 @@ impl Daemon {
             src.symlink_metadata()
                 .map_err(|e| format!("cannot read source {}: {e}", src.display()))?;
         }
-        let config = job::xcp_config(&spec.options);
+        let config = run::xcp_config(&spec.options);
         // A move is refused onto or into its source as a copy is.
         for src in &spec.sources {
             libxcp::check_source_target(src, &spec.dest, &config).map_err(|e| e.to_string())?;
@@ -215,7 +216,7 @@ impl Daemon {
                 Ok(())
             }
             JobState::Running | JobState::Scanning | JobState::Paused => job.cancel_run(),
-            s => Err(format!("job {id} has already ended ({})", state_name(s))),
+            s => Err(format!("job {id} has already ended ({})", s)),
         }
     }
 
@@ -225,7 +226,7 @@ impl Daemon {
         let job = Self::job(&st, id)?;
         let state = job.state();
         if !state.is_ended() {
-            return Err(format!("job {id} is {}; only ended jobs can be forgotten", state_name(state)));
+            return Err(format!("job {id} is {}; only ended jobs can be forgotten", state));
         }
         st.jobs.remove(id);
         self.store.remove_job(id).map_err(|e| format!("cannot remove job {id}: {e}"))
@@ -255,7 +256,7 @@ impl Daemon {
             st.busy.insert(job.dev, job.id.clone());
             let (me, id, dev) = (Arc::clone(self), job.id.clone(), job.dev);
             let job_id = job.id.clone();
-            if let Err(e) = job::run(job, self.cfg.start_paused, move || me.job_ended(&id, dev)) {
+            if let Err(e) = run::run(job, self.cfg.start_paused, move || me.job_ended(&id, dev)) {
                 // The job has been recorded as failed; free its device for the next one.
                 error!("Job {job_id}: cannot start: {e}");
                 st.busy.remove(&dev);

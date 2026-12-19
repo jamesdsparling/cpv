@@ -7,11 +7,13 @@
 //!
 //! - [`server`]: the socket and the connections.
 //! - [`daemon`]: the job manager and the queue per destination device.
-//! - [`job`]: one job's summary, history and copy run on libxcp.
+//! - [`job`]: one job's summary, history and subscribers.
+//! - [`run`]: running a job on libxcp.
 //! - [`store`]: the state directory (`~/.cache/cpv`).
 
 pub mod daemon;
 pub mod job;
+pub mod run;
 pub mod server;
 pub mod store;
 pub mod time;
