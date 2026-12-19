@@ -66,7 +66,10 @@ pub enum EventKind {
         path: PathBuf,
         reason: String,
     },
-    /// A per-file error (the job goes on), or with no path one that stopped the job.
+    /// An error. `path` is the source file it concerns, absent for one not tied to a file
+    /// (the tree walk, the job's start). The job goes on after a file's error and ends
+    /// `completed`, with `errors` in its summary, unless the error stopped it: then it ends
+    /// `failed`.
     Error {
         #[serde(default, skip_serializing_if = "Option::is_none", with = "wire_path::option")]
         path: Option<PathBuf>,

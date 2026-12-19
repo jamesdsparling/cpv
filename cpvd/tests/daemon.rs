@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use cpv_proto::history::HistoryReader;
 use cpv_proto::{
-    Conflict, Event, EventKind, Incoming, JobId, JobSpec, JobState, JobSummary, Mode, Op, Options, Reflink,
+    Conflict, Driver, Event, EventKind, Incoming, JobId, JobSpec, JobState, JobSummary, Mode, Op, Options, Reflink,
     Reply, Request,
 };
 use tempfile::TempDir;
@@ -1017,4 +1017,67 @@ fn resume_without_a_target_record_writes_one_so_a_second_resume_is_not_nested() 
     assert!(!new.join("src").exists(), "second resume nested the tree in {new:?}");
     assert_eq!(fs::read(new.join("sub/b.txt")).unwrap(), b"world");
     assert_eq!(fs::metadata(new.join("big.bin")).unwrap().len(), 3 * 1024 * 1024 + 17);
+}
+
+fn error_events(events: &[Event]) -> Vec<(Option<PathBuf>, String)> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Error { path, msg } => Some((path.clone(), msg.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn unreadable_file_is_an_error_and_the_copy_goes_on() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let unreadable = src.join("sub/b.txt");
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&unreadable).is_ok() {
+        eprintln!("skipped: running as root");
+        return;
+    }
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+    for driver in [Driver::ParFile, Driver::ParBlock] {
+        let mut sp = spec(&[&src], &dest);
+        sp.options.driver = driver;
+        let id = c.start(sp);
+        let events = c.subscribe(&id, 0);
+        assert_eq!(states(&events).last(), Some(&JobState::Completed), "{driver:?}");
+        let errors = error_events(&events);
+        assert_eq!(errors.len(), 1, "{driver:?}: {errors:?}");
+        assert_eq!(errors[0].0.as_deref(), Some(unreadable.as_path()), "{driver:?}");
+        assert!(errors[0].1.contains("Permission denied"), "{driver:?}: {errors:?}");
+        let s = c.wait_state(&id, JobState::Completed);
+        assert_eq!((s.files_done, s.errors), (2, 1), "{driver:?}");
+        assert_eq!(fs::read(dest.join("src/a.txt")).unwrap(), b"hello", "{driver:?}");
+        assert!(dest.join("src/big.bin").exists(), "{driver:?}");
+        fs::remove_dir_all(dest.join("src")).unwrap();
+    }
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
+fn an_error_that_stops_the_copy_fails_the_job() {
+    let tmp = TempDir::new().unwrap();
+    let src = source_tree(tmp.path(), "src");
+    let dest = tmp.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("a.txt"), b"kept").unwrap();
+    let d = Daemon::spawn(tmp.path(), &[]);
+    let mut c = d.client();
+    let mut sp = spec(&[&src.join("a.txt"), &src.join("big.bin")], &dest);
+    sp.options.conflict = Conflict::Abort;
+    let id = c.start(sp);
+    let events = c.subscribe(&id, 0);
+    assert_eq!(states(&events).last(), Some(&JobState::Failed));
+    let errors = error_events(&events);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0.as_deref(), Some(src.join("a.txt").as_path()));
+    assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"kept");
 }

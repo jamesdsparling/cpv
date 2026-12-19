@@ -19,7 +19,7 @@ use crossbeam_channel as cbc;
 use libxcp::config::{Config, Conflict as XcpConflict, Verify};
 use libxcp::control::{JobControl, is_cancelled_error};
 use libxcp::drivers::{Drivers, load_driver};
-use libxcp::errors::Result as XcpResult;
+use libxcp::errors::{Result as XcpResult, XcpError};
 use libxcp::mover::move_with_control;
 use libxcp::feedback::{SkipReason, StatusUpdate, StatusUpdater};
 use log::{error, info, warn};
@@ -417,6 +417,8 @@ pub fn xcp_config(opts: &cpv_proto::Options) -> Result<Config, String> {
             Reflink::Always => libxcp::config::Reflink::Always,
             Reflink::Never => libxcp::config::Reflink::Never,
         },
+        // Per-file errors are `error` events and the job goes on (design/daemon.md).
+        keep_going: true,
         ..Config::default()
     };
     config.conflict = match opts.conflict {
@@ -607,14 +609,25 @@ fn run_job(job: &Arc<Job>, control: JobControl) -> JobState {
     rec.tick(true);
 
     let result = copy.join().unwrap_or_else(|_| Err(anyhow::anyhow!("copy thread panicked")));
+    let files_failed = match result.as_ref().map_err(|e| e.downcast_ref::<XcpError>()) {
+        Err(Some(XcpError::FilesFailed(n))) => Some(*n),
+        _ => None,
+    };
     match result {
         Ok(()) => JobState::Completed,
         Err(e) if is_cancelled_error(&e) => JobState::Cancelled,
+        // Every other file was copied; the failed ones are `error` events.
+        Err(_) if files_failed.is_some() && spec.mode == Mode::Copy => JobState::Completed,
         Err(e) => {
-            // A per-file error has already been recorded as it happened; libxcp then stops.
-            // (A move that failed before its delete phase has deleted no source.)
-            if rec.errors == 0 {
-                job.record(EventKind::Error { path: None, msg: e.to_string() });
+            // libxcp reports an error that stops the copy as an `error` event before it
+            // returns it, and a move whose copy had failed files deletes no source; record
+            // the result only when no event said why the job failed.
+            if rec.errors == 0 || files_failed.is_some() {
+                let msg = match files_failed {
+                    Some(n) => format!("{n} file(s) could not be copied; no source was deleted"),
+                    None => e.to_string(),
+                };
+                job.record(EventKind::Error { path: None, msg });
             }
             JobState::Failed
         }
@@ -675,9 +688,13 @@ impl Recorder {
                 };
                 self.job.record(EventKind::Skipped { path, reason: reason.into() });
             }
-            StatusUpdate::Error(e) => {
+            StatusUpdate::Error { path, err } => {
                 self.errors += 1;
-                self.job.record(EventKind::Error { path: None, msg: e.to_string() });
+                let msg = match err {
+                    XcpError::CopyError(msg) => msg,
+                    err => err.to_string(),
+                };
+                self.job.record(EventKind::Error { path, msg });
             }
         }
     }
