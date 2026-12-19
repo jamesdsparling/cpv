@@ -51,10 +51,6 @@ impl Store {
         Ok(store)
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     pub fn jobs_dir(&self) -> PathBuf {
         self.root.join("jobs")
     }

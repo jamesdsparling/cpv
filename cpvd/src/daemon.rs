@@ -111,10 +111,6 @@ impl Daemon {
         Ok(daemon)
     }
 
-    pub fn store(&self) -> &Store {
-        &self.store
-    }
-
     fn lock(&self) -> MutexGuard<'_, State> {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -130,7 +126,7 @@ impl Daemon {
             src.symlink_metadata()
                 .map_err(|e| format!("cannot read source {}: {e}", src.display()))?;
         }
-        let config = job::xcp_config(&spec.options)?;
+        let config = job::xcp_config(&spec.options);
         // A move is refused onto or into its source as a copy is.
         for src in &spec.sources {
             libxcp::check_source_target(src, &spec.dest, &config).map_err(|e| e.to_string())?;

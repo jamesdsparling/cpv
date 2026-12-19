@@ -407,7 +407,7 @@ pub fn state_name(state: JobState) -> &'static str {
 }
 
 /// The libxcp configuration for a job's options.
-pub fn xcp_config(opts: &cpv_proto::Options) -> Result<Config, String> {
+pub fn xcp_config(opts: &cpv_proto::Options) -> Config {
     let mut config = Config {
         workers: 0,
         block_size: BLOCK_SIZE,
@@ -428,7 +428,7 @@ pub fn xcp_config(opts: &cpv_proto::Options) -> Result<Config, String> {
         Conflict::Backup => XcpConflict::Backup,
         Conflict::Abort => XcpConflict::Abort,
     };
-    Ok(config)
+    config
 }
 
 /// For a job that was interrupted before: the source files its earlier runs started
@@ -543,16 +543,14 @@ fn run_job(job: &Arc<Job>, control: JobControl) -> JobState {
     }
 
     let resume = resume_paths(&job.dir).map_err(|e| format!("cannot read history: {e}"));
-    let loaded = xcp_config(&spec.options)
-        .and_then(|mut c| {
-            c.resume_paths = resume?.map(Arc::new);
-            c.no_target_directory = fix_target(job, &spec, c.resume_paths.is_some())?;
-            Ok(Arc::new(c))
-        })
-        .and_then(|c| {
-            let d = load_driver(xcp_driver(spec.options.driver), &c).map_err(|e| e.to_string())?;
-            Ok((c, d))
-        });
+    let loaded = (|| {
+        let mut c = xcp_config(&spec.options);
+        c.resume_paths = resume?.map(Arc::new);
+        c.no_target_directory = fix_target(job, &spec, c.resume_paths.is_some())?;
+        let c = Arc::new(c);
+        let d = load_driver(xcp_driver(spec.options.driver), &c).map_err(|e| e.to_string())?;
+        Ok::<_, String>((c, d))
+    })();
     let (config, driver) = match loaded {
         Ok(cd) => cd,
         Err(msg) => {
@@ -734,7 +732,7 @@ mod tests {
     #[test]
     fn conflict_mapping() {
         let opts = |conflict| cpv_proto::Options { conflict, ..Default::default() };
-        let c = xcp_config(&opts(Conflict::Overwrite)).unwrap();
+        let c = xcp_config(&opts(Conflict::Overwrite));
         assert_eq!(c.conflict, XcpConflict::Overwrite);
         assert_eq!(c.block_size, BLOCK_SIZE);
         for (ours, theirs) in [
@@ -743,7 +741,7 @@ mod tests {
             (Conflict::Backup, XcpConflict::Backup),
             (Conflict::Abort, XcpConflict::Abort),
         ] {
-            assert_eq!(xcp_config(&opts(ours)).unwrap().conflict, theirs);
+            assert_eq!(xcp_config(&opts(ours)).conflict, theirs);
         }
     }
 
