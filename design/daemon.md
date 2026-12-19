@@ -162,8 +162,11 @@ running/paused at daemon stop or crash -> interrupted
 
 - Jobs run one at a time per destination device by default, the rest wait in `queued` (copies to the
   same disk in parallel only make both slower); jobs to different devices run concurrently.
-- Per-file errors are logged as `error` events and the job goes on; the job ends `completed` with an
-  error count, or `failed` if it could not go on at all (destination missing, disk full).
+- Per-file errors are logged as `error` events with the file's path and the job goes on (libxcp
+  keep-going mode); the job ends `completed` with an error count (`errors` in its summary), or
+  `failed` if it could not go on at all (destination missing, disk full, an `abort` conflict). The
+  error that stopped it is an `error` event too. A move whose copy had failed files deletes no source
+  and ends `failed`.
 - **Daemon restart**: queued jobs stay queued and start again. Jobs that were running or paused
   become `interrupted` (the history says how far they got). `cpv resume ID` on an interrupted job
   starts it again with its own conflict policy, except for the files its earlier runs started (their
@@ -220,7 +223,7 @@ configurable and defaults to `~/.cache/cpv`.
    to `Abort` so `xcp` keeps its flags, and a `StatusUpdate::Skipped { path, reason }` event.
 4. **Serialisable events**: `StatusUpdate` holds an `XcpError`, which is not serialisable. The
    daemon converts to its own wire type, so libxcp only needs the error to carry the path it
-   happened on. No serde in libxcp.
+   happened on (`StatusUpdate::Error { path, err }`). No serde in libxcp.
 5. **Re-entrancy**: several jobs in one process need libxcp to keep no mutable global state. The
    only global today is an immutable `OnceLock<Regex>` in `backup.rs`; config is per driver in an
    `Arc<Config>`. `backup.rs` does read `current_dir()` (line 41), which in a daemon is not the
