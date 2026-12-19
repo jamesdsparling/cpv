@@ -20,8 +20,8 @@
 //! milliseconds since the job started, the same stream `cpvd` writes as a job's history
 //! (`design/daemon.md`, "Event format"). Replaying a history therefore draws the graph exactly as
 //! it was drawn live. The in-process copy reaches a view through a [`Feed`], which turns libxcp's
-//! raw byte counts into that stream with the daemon's [`ProgressTicker`]: one cumulative
-//! `progress` event at most every [`PROGRESS_INTERVAL`].
+//! raw byte counts into that stream with libxcp's [`ProgressTicker`], as the daemon does: one
+//! cumulative `progress` event at most every [`PROGRESS_INTERVAL`].
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -90,7 +90,6 @@ pub trait View {
     fn apply(&self, t: Duration, ev: &Event);
 
     /// Applies a run of events, such as a job's history before following it live.
-    #[allow(dead_code)] // The entry point for `cpv attach` (#10).
     fn replay(&self, events: &mut dyn Iterator<Item = (Duration, Event)>) {
         for (t, ev) in events {
             self.apply(t, &ev);
@@ -106,8 +105,6 @@ pub trait ProgressBar {
     fn file_start(&self, _path: &Path, _size: u64) {}
     /// A file copy has finished, with the time it took.
     fn file_end(&self, _path: &Path, _size: u64, _elapsed: Duration) {}
-    #[allow(unused)]
-    fn set_size(&self, size: u64);
     fn inc_size(&self, size: u64);
     fn inc(&self, size: u64);
     fn end(&self);
@@ -198,10 +195,6 @@ impl ProgressBar for Feed {
         self.file_end_at(self.now(), path, size, elapsed);
     }
 
-    fn set_size(&self, size: u64) {
-        self.update(self.now(), false, |tk| tk.set_total(size));
-    }
-
     fn inc_size(&self, size: u64) {
         self.inc_size_at(self.now(), size);
     }
@@ -218,7 +211,6 @@ impl ProgressBar for Feed {
 struct NoopBar;
 
 impl ProgressBar for NoopBar {
-    fn set_size(&self, _size: u64) {}
     fn inc_size(&self, _size: u64) {}
     fn inc(&self, _size: u64) {}
     fn end(&self) {}
