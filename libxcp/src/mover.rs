@@ -347,7 +347,7 @@ fn verified(from: &Path, meta: &Metadata, target: &Path, verify: Verify, control
     let (sft, tft) = (meta.file_type(), tmeta.file_type());
     let ok = if sft.is_file() {
         tft.is_file() && meta.len() == tmeta.len()
-            && (verify == Verify::Size || same_contents(from, target, control)?)
+            && (verify == Verify::Size || same_contents(from, target, meta.len(), control)?)
     } else if sft.is_symlink() {
         tft.is_symlink() && read_link(from)? == read_link(target)?
     } else {
@@ -360,11 +360,14 @@ fn verified(from: &Path, meta: &Metadata, target: &Path, verify: Verify, control
 }
 
 /// Compare two regular files byte for byte, checking `control` before
-/// each chunk.
-fn same_contents(a: &Path, b: &Path, control: &JobControl) -> Result<bool> {
-    const CHUNK: usize = 1 << 20;
+/// each chunk. `len` is the expected length: the buffers are sized to
+/// it (one byte more, so a file of that length ends in one read) up to
+/// 1 MiB, as a fresh 1 MiB allocation per small file dominates the time.
+fn same_contents(a: &Path, b: &Path, len: u64, control: &JobControl) -> Result<bool> {
+    const CHUNK: u64 = 1 << 20;
+    let size = len.saturating_add(1).min(CHUNK) as usize;
     let (mut fa, mut fb) = (File::open(a)?, File::open(b)?);
-    let (mut ba, mut bb) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
+    let (mut ba, mut bb) = (vec![0u8; size], vec![0u8; size]);
     loop {
         control.check()?;
         let na = read_full(&mut fa, &mut ba)?;
@@ -812,6 +815,37 @@ mod tests {
 
         assert!(r.is_err());
         assert!(a.exists() && b.exists());
+        Ok(())
+    }
+
+    /// Buffers sized to the file: equal and differing contents at the
+    /// buffer boundaries, and a file longer than the expected length.
+    #[test]
+    fn same_contents_sizes() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        let control = JobControl::new();
+        let big = (1usize << 20) + 3;
+        for n in [0, 1, 4096, (1 << 20) - 1, 1 << 20, big] {
+            let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+            write(&a, &data)?;
+            write(&b, &data)?;
+            assert!(same_contents(&a, &b, n as u64, &control)?, "equal {n}");
+            if n > 0 {
+                let mut other = data.clone();
+                other[n - 1] ^= 1;
+                write(&b, &other)?;
+                assert!(!same_contents(&a, &b, n as u64, &control)?, "last byte differs {n}");
+            }
+            // The target grew past the length the buffers were sized for.
+            let mut longer = data.clone();
+            longer.push(7);
+            write(&b, &longer)?;
+            assert!(!same_contents(&a, &b, n as u64, &control)?, "longer {n}");
+            // Both grew equally: still compared to the end.
+            write(&a, &longer)?;
+            assert!(same_contents(&a, &b, n as u64, &control)?, "both longer {n}");
+        }
         Ok(())
     }
 }
