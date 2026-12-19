@@ -158,13 +158,31 @@ impl Failures {
         Err(err)
     }
 
+    /// The number of failed files so far.
+    pub(crate) fn failed(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
     /// The copy's result once all files are done: [XcpError::FilesFailed]
     /// if any file failed.
     pub(crate) fn result(&self) -> Result<()> {
-        match self.count.load(Ordering::Relaxed) {
-            0 => Ok(()),
-            n => Err(XcpError::FilesFailed(n).into()),
-        }
+        with_failed(Ok(()), self.failed())
+    }
+}
+
+/// Add `n` failed files to the result `r` of a copy: an [XcpError::FilesFailed]
+/// count grows by `n`, success becomes `FilesFailed(n)`, and any other
+/// error is kept as it is.
+pub(crate) fn with_failed(r: Result<()>, n: u64) -> Result<()> {
+    if n == 0 {
+        return r;
+    }
+    match r {
+        Ok(()) => Err(XcpError::FilesFailed(n).into()),
+        Err(e) => match e.downcast_ref::<XcpError>() {
+            Some(XcpError::FilesFailed(m)) => Err(XcpError::FilesFailed(m + n).into()),
+            _ => Err(e),
+        },
     }
 }
 
@@ -188,7 +206,7 @@ pub(crate) fn report_walk_error(r: Result<()>, updates: &Arc<dyn StatusUpdater>)
 }
 
 /// Errors that stop the copy even in keep-going mode.
-fn stops_copy(err: &anyhow::Error) -> bool {
+pub(crate) fn stops_copy(err: &anyhow::Error) -> bool {
     is_cancelled_error(err)
         || matches!(err.downcast_ref::<XcpError>(), Some(XcpError::DestinationExists(..)))
         || is_disk_full(err.chain())
@@ -218,6 +236,8 @@ pub(crate) fn is_disk_full<'a>(mut chain: impl Iterator<Item = &'a (dyn Error + 
 /// closed. Every thread is joined before this returns, so nothing is
 /// still writing afterwards. Returns the first error (a walk error is
 /// reported first), or [XcpError::Cancelled] once the job is cancelled.
+/// In keep-going mode the entries the walk failed on are added to the
+/// result's [XcpError::FilesFailed] count (see [with_failed]).
 pub(crate) fn run_driver<F>(
     sources: Vec<PathBuf>,
     dest: &Path,
@@ -231,12 +251,14 @@ where
     F: Fn(cbc::Receiver<Operation>) -> Result<()> + Sync,
 {
     let (work_tx, work_rx) = cbc::unbounded();
-    thread::scope(|s| {
+    let walk_failures = Failures::new(config);
+    let r = thread::scope(|s| {
         // The walker owns the sender, so the queue closes when it ends
         // and the consumers shut down once it is drained.
         let walker = {
             let (st, ctl) = (stats.clone(), control.clone());
-            s.spawn(move || tree_walker(sources, dest, config, work_tx, st, ctl))
+            let failures = &walk_failures;
+            s.spawn(move || tree_walker(sources, dest, config, work_tx, st, ctl, failures))
         };
         let joins: Vec<_> = (0..consumers)
             .map(|_| {
@@ -264,7 +286,8 @@ where
             None if cancelled => Err(XcpError::Cancelled.into()),
             None => Ok(()),
         }
-    })
+    });
+    with_failed(r, walk_failures.failed())
 }
 
 /// How a driver's copy of one file went, if it did not fail.
@@ -401,6 +424,18 @@ mod tests {
 
     // A walk error is reported without a path; a cancel or an early
     // shutdown (reported by the walker) is not.
+    #[test]
+    fn with_failed_adds_to_the_count() {
+        let count = |r: Result<()>| match r.unwrap_err().downcast_ref::<XcpError>() {
+            Some(XcpError::FilesFailed(n)) => Some(*n),
+            _ => None,
+        };
+        assert!(with_failed(Ok(()), 0).is_ok());
+        assert_eq!(count(with_failed(Ok(()), 2)), Some(2));
+        assert_eq!(count(with_failed(Err(XcpError::FilesFailed(3).into()), 2)), Some(5));
+        assert_eq!(count(with_failed(Err(XcpError::Cancelled.into()), 2)), None);
+    }
+
     #[test]
     fn walk_errors_are_reported() {
         let (errors, updates) = errors();

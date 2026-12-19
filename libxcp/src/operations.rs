@@ -15,7 +15,7 @@
  */
 
 use std::os::unix::fs::{chown, symlink, MetadataExt};
-use std::{cmp, thread};
+use std::{cmp, iter, thread};
 use std::fs::{self, canonicalize, create_dir_all, read_link, remove_file, File, Metadata, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -31,6 +31,7 @@ use walkdir::WalkDir;
 use crate::backup::{get_backup_path, needs_backup};
 use crate::config::{Config, Conflict, Reflink};
 use crate::control::JobControl;
+use crate::drivers::{is_disk_full, stops_copy, Failures};
 use crate::errors::{Result, XcpError};
 use crate::feedback::{SkipReason, StatusUpdate, StatusUpdater};
 use crate::paths::{parse_ignore, ignore_filter};
@@ -213,13 +214,31 @@ pub enum Operation {
     Special(PathBuf, PathBuf),
 }
 
-pub fn tree_walker(
+/// What the walker does with one entry of the tree.
+enum Step {
+    /// Nothing more to send (a directory, now created).
+    Done,
+    Skip(PathBuf, SkipReason),
+    Op(Operation),
+    /// A file of `size` bytes to copy.
+    File(PathBuf, PathBuf, u64),
+    /// The target exists and conflicts are [Conflict::Abort].
+    Exists(PathBuf, PathBuf),
+}
+
+/// Walk `sources` and send what to copy to `work_tx`. In keep-going
+/// mode an entry that cannot be read or made (an unreadable directory,
+/// a dangling link to dereference, a target directory that cannot be
+/// created, an unsupported file type) is recorded in `failures` and
+/// skipped, with its contents; otherwise its error ends the walk.
+pub(crate) fn tree_walker(
     sources: Vec<PathBuf>,
     dest: &Path,
     config: &Config,
     work_tx: cbc::Sender<Operation>,
     stats: Arc<dyn StatusUpdater>,
     control: JobControl,
+    failures: &Failures,
 ) -> Result<()> {
     debug!("Starting walk worker {:?}", thread::current().id());
     let mut scanned_files = 0u64;
@@ -231,101 +250,152 @@ pub fn tree_walker(
 
         let gitignore = parse_ignore(&source, config)?;
 
-        for entry in WalkDir::new(&source).follow_root_links(false)
+        let mut walk = WalkDir::new(&source).follow_root_links(false)
             .into_iter()
-            .filter_entry(|e| ignore_filter(e, &gitignore))
-        {
+            .filter_entry(|e| ignore_filter(e, &gitignore));
+        while let Some(entry) = walk.next() {
             control.check()?;
             debug!("Got tree entry {entry:?}");
-            let epath = entry?.into_path();
-            let from = if config.dereference {
-                let cpath = canonicalize(&epath)?;
-                debug!("Dereferencing {epath:?} into {cpath:?}");
-                cpath
-            } else {
-                epath.clone()
+            // `entered`: walkdir descends into the entry, so its
+            // contents are skipped if it fails.
+            let step = match entry {
+                Ok(entry) => {
+                    let entered = entry.file_type().is_dir();
+                    let epath = entry.into_path();
+                    walk_entry(&epath, &source, &target_base, config).map_err(|e| (epath, e, entered))
+                }
+                Err(e) => {
+                    // walkdir has already skipped the contents of a
+                    // directory it could not read.
+                    let path = e.path().unwrap_or(&source).to_path_buf();
+                    Err((path, e.into(), false))
+                }
             };
-            let meta = from.symlink_metadata()?;
-            let path = epath.strip_prefix(&source)?;
-            let target = if !empty_path(path) {
-                target_base.join(path)
-            } else {
-                target_base.clone()
-            };
-
-            if config.resuming() && is_resumed_target(&from, &meta, &target)? {
-                // Made by the interrupted run (or identical anyway).
-                if !meta.is_dir() {
-                    debug!("Skipping {from:?}: {target:?} is identical (resume)");
-                    stats.send(StatusUpdate::Skipped { path: from, reason: SkipReason::Identical })?;
+            let step = match step {
+                Ok(step) => step,
+                Err((path, err, entered)) => {
+                    walk_failed(&path, err, failures, &stats)?;
+                    if entered {
+                        walk.skip_current_dir();
+                    }
                     continue;
                 }
-            } else if config.conflict_for(&from) == Conflict::Abort && target.exists() {
-                let msg = "Destination file exists and --no-clobber is set.";
-                stats.send(StatusUpdate::Error {
-                    path: Some(from),
-                    err: XcpError::DestinationExists(msg, target),
-                })?;
-                return Err(XcpError::EarlyShutdown(msg).into());
-            }
-
-            let ft = FileType::from(meta.file_type());
-
-            if !matches!(ft, FileType::Dir) &&
-                let Some(reason) = skip_reason(&from, &meta, &target, config)?
-            {
-                debug!("Skipping {from:?}: {target:?} exists ({reason:?})");
-                stats.send(StatusUpdate::Skipped { path: from, reason })?;
-                continue;
-            }
-            match ft {
-                FileType::File => {
+            };
+            match step {
+                Step::Done => {}
+                Step::Skip(path, reason) => {
+                    debug!("Skipping {path:?} ({reason:?})");
+                    stats.send(StatusUpdate::Skipped { path, reason })?;
+                }
+                Step::File(from, target, size) => {
                     debug!("Send copy operation {from:?} to {target:?}");
                     scanned_files += 1;
-                    scanned_bytes += meta.len();
-                    stats.send(StatusUpdate::Size(meta.len()))?;
+                    scanned_bytes += size;
+                    stats.send(StatusUpdate::Size(size))?;
                     work_tx.send(Operation::Copy(from, target))?;
                 }
-
-                FileType::Symlink => {
-                    let lfile = read_link(from)?;
-                    debug!("Send symlink operation {lfile:?} to {target:?}");
-                    work_tx.send(Operation::Link(lfile, target))?;
+                Step::Op(op) => {
+                    debug!("Send operation {op:?}");
+                    work_tx.send(op)?;
                 }
-
-                FileType::Dir => {
-                    // Create dir tree immediately as we can't
-                    // guarantee a worker will action the creation
-                    // before a subsequent copy operation requires it.
-                    debug!("Creating target directory {target:?}");
-                    if let Err(err) = create_dir_all(&target) {
-                        let msg = format!("Error creating target directory: {err}");
-                        error!("{msg}");
-                        return Err(XcpError::CopyError(msg).into())
-                    }
-                    if config.ownership &&
-                        let Err(e) = chown(&target, Some(meta.uid()), Some(meta.gid()))
-                    {
-                        warn!("Failed to copy directory ownership: {target:?}: {e}");
-                    }
+                Step::Exists(from, target) => {
+                    let msg = "Destination file exists and --no-clobber is set.";
+                    stats.send(StatusUpdate::Error {
+                        path: Some(from),
+                        err: XcpError::DestinationExists(msg, target),
+                    })?;
+                    return Err(XcpError::EarlyShutdown(msg).into());
                 }
-
-                FileType::Socket | FileType::Char | FileType::Fifo => {
-                    debug!("Special file found: {from:?} to {target:?}");
-                    work_tx.send(Operation::Special(from, target))?;
-                }
-
-                FileType::Block | FileType::Other => {
-                    error!("Unsupported filetype found: {target:?} -> {ft:?}");
-                    return Err(XcpError::UnknownFileType(target).into());
-                }
-            };
+            }
         }
     }
     debug!("Walk-worker finished: {:?}", thread::current().id());
     stats.send(StatusUpdate::ScanDone { files: scanned_files, bytes: scanned_bytes })?;
 
     Ok(())
+}
+
+/// Handle the error `err` of the walk entry `path`: in keep-going mode
+/// record it as a failed file and go on, unless it stops any copy (a
+/// full disk); otherwise return it, ending the walk.
+fn walk_failed(path: &Path, err: anyhow::Error, failures: &Failures, stats: &Arc<dyn StatusUpdater>) -> Result<()> {
+    if failures.keep_going() && !stops_copy(&err) {
+        return failures.record(path, &err, stats);
+    }
+    Err(err)
+}
+
+/// Look at one entry `epath` of the walk of `source` and decide what to
+/// do with it; a directory is created here.
+fn walk_entry(epath: &Path, source: &Path, target_base: &Path, config: &Config) -> Result<Step> {
+    let from = if config.dereference {
+        let cpath = canonicalize(epath)?;
+        debug!("Dereferencing {epath:?} into {cpath:?}");
+        cpath
+    } else {
+        epath.to_path_buf()
+    };
+    let meta = from.symlink_metadata()?;
+    let path = epath.strip_prefix(source)?;
+    let target = if !empty_path(path) {
+        target_base.join(path)
+    } else {
+        target_base.to_path_buf()
+    };
+
+    if config.resuming() && is_resumed_target(&from, &meta, &target)? {
+        // Made by the interrupted run (or identical anyway).
+        if !meta.is_dir() {
+            debug!("{target:?} is identical (resume)");
+            return Ok(Step::Skip(from, SkipReason::Identical));
+        }
+    } else if config.conflict_for(&from) == Conflict::Abort && target.exists() {
+        return Ok(Step::Exists(from, target));
+    }
+
+    let ft = FileType::from(meta.file_type());
+
+    if !matches!(ft, FileType::Dir) &&
+        let Some(reason) = skip_reason(&from, &meta, &target, config)?
+    {
+        debug!("{target:?} exists ({reason:?})");
+        return Ok(Step::Skip(from, reason));
+    }
+    let step = match ft {
+        FileType::File => Step::File(from, target, meta.len()),
+
+        FileType::Symlink => Step::Op(Operation::Link(read_link(from)?, target)),
+
+        FileType::Dir => {
+            // Create dir tree immediately as we can't
+            // guarantee a worker will action the creation
+            // before a subsequent copy operation requires it.
+            debug!("Creating target directory {target:?}");
+            if let Err(err) = create_dir_all(&target) {
+                let msg = format!("Error creating target directory: {err}");
+                error!("{msg}");
+                if is_disk_full(iter::once(&err as &(dyn std::error::Error + 'static))) {
+                    // Keep the io::Error so that a full disk stops the copy.
+                    return Err(anyhow::Error::new(err).context(msg));
+                }
+                return Err(XcpError::CopyError(msg).into())
+            }
+            if config.ownership &&
+                let Err(e) = chown(&target, Some(meta.uid()), Some(meta.gid()))
+            {
+                warn!("Failed to copy directory ownership: {target:?}: {e}");
+            }
+            Step::Done
+        }
+
+        FileType::Socket | FileType::Char | FileType::Fifo => Step::Op(Operation::Special(from, target)),
+
+        FileType::Block | FileType::Other => {
+            error!("Unsupported filetype found: {target:?} -> {ft:?}");
+            return Err(XcpError::UnknownFileType(target).into());
+        }
+    };
+    Ok(step)
 }
 
 /// Where `source` goes: inside `dest` if that is an existing directory

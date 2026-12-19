@@ -116,3 +116,155 @@ fn default_still_stops_on_error() {
                    "{driver:?}: error does not name the file: {errors:?}");
     }
 }
+
+/// A source tree `src/` with an unreadable directory `locked/` (made
+/// first, so first in readdir order on most filesystems) and 30
+/// directories `d0..d29` of one file each, or `None` when `locked/` can
+/// be read anyway (root).
+fn tree_with_unreadable_dir(dir: &Path) -> Option<PathBuf> {
+    let src = dir.join("src");
+    fs::create_dir(&src).unwrap();
+    let locked = src.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("hidden"), b"x").unwrap();
+    for i in 0..30 {
+        let d = src.join(format!("d{i}"));
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("f"), format!("file {i}")).unwrap();
+    }
+    fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&locked).is_ok() {
+        fs::set_permissions(&locked, Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipping: unreadable directory is readable (root?)");
+        return None;
+    }
+    Some(src)
+}
+
+#[test]
+fn unreadable_dir_is_reported_and_others_copied() {
+    for driver in drivers() {
+        let dir = TempDir::new().unwrap();
+        let Some(src) = tree_with_unreadable_dir(dir.path()) else { return };
+        let dest = dir.path().join("dest");
+
+        let errors = Arc::new(Errors::default());
+        let r = load_driver(driver, &config(true)).unwrap()
+            .copy(vec![src.clone()], &dest, errors.clone());
+        // Let TempDir remove it.
+        fs::set_permissions(src.join("locked"), Permissions::from_mode(0o755)).unwrap();
+
+        let err = r.expect_err("a failed directory fails the result");
+        assert!(matches!(err.downcast_ref::<XcpError>(), Some(XcpError::FilesFailed(1))),
+                "{driver:?}: expected FilesFailed(1), got {err}");
+        for i in 0..30 {
+            assert_eq!(fs::read_to_string(dest.join(format!("d{i}/f"))).unwrap(), format!("file {i}"),
+                       "{driver:?}: d{i}");
+        }
+        assert!(!dest.join("locked/hidden").exists(), "{driver:?}");
+        let errors = errors.0.lock().unwrap();
+        assert_eq!(errors.len(), 1, "{driver:?}: errors reported: {errors:?}");
+        assert_eq!(errors[0].0, Some(src.join("locked")), "{driver:?}: error does not name the directory");
+        assert!(errors[0].1.contains("Permission denied"), "{driver:?}: {}", errors[0].1);
+    }
+}
+
+#[test]
+#[ignore = "ParFile drops the walk count until parfile.rs adds it (#39)"]
+fn unreadable_dir_and_file_are_both_counted() {
+    for driver in drivers() {
+        let dir = TempDir::new().unwrap();
+        let Some(src) = tree_with_unreadable_dir(dir.path()) else { return };
+        fs::write(src.join("d0/locked"), b"y").unwrap();
+        fs::set_permissions(src.join("d0/locked"), Permissions::from_mode(0o000)).unwrap();
+        let dest = dir.path().join("dest");
+
+        let errors = Arc::new(Errors::default());
+        let r = load_driver(driver, &config(true)).unwrap()
+            .copy(vec![src.clone()], &dest, errors.clone());
+        fs::set_permissions(src.join("locked"), Permissions::from_mode(0o755)).unwrap();
+
+        let err = r.expect_err("failures fail the result");
+        assert!(matches!(err.downcast_ref::<XcpError>(), Some(XcpError::FilesFailed(2))),
+                "{driver:?}: expected FilesFailed(2), got {err}");
+        assert_eq!(fs::read_to_string(dest.join("d29/f")).unwrap(), "file 29", "{driver:?}");
+        assert_eq!(errors.0.lock().unwrap().len(), 2, "{driver:?}");
+    }
+}
+
+#[test]
+fn dangling_link_with_dereference_is_reported_and_others_copied() {
+    for driver in drivers() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a"), b"a").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), src.join("dangling")).unwrap();
+        fs::write(src.join("z"), b"z").unwrap();
+        let dest = dir.path().join("dest");
+
+        let config = Arc::new(Config { dereference: true, ..(*config(true)).clone() });
+        let errors = Arc::new(Errors::default());
+        let r = load_driver(driver, &config).unwrap()
+            .copy(vec![src.clone()], &dest, errors.clone());
+
+        let err = r.expect_err("a dangling link fails the result");
+        assert!(matches!(err.downcast_ref::<XcpError>(), Some(XcpError::FilesFailed(1))),
+                "{driver:?}: expected FilesFailed(1), got {err}");
+        assert_eq!(fs::read(dest.join("a")).unwrap(), b"a", "{driver:?}");
+        assert_eq!(fs::read(dest.join("z")).unwrap(), b"z", "{driver:?}");
+        let errors = errors.0.lock().unwrap();
+        assert_eq!(errors.len(), 1, "{driver:?}: errors reported: {errors:?}");
+        assert_eq!(errors[0].0, Some(src.join("dangling")), "{driver:?}");
+    }
+}
+
+#[test]
+fn unreadable_dir_without_keep_going_stops() {
+    for driver in drivers() {
+        let dir = TempDir::new().unwrap();
+        let Some(src) = tree_with_unreadable_dir(dir.path()) else { return };
+        let dest = dir.path().join("dest");
+
+        let errors = Arc::new(Errors::default());
+        let r = load_driver(driver, &config(false)).unwrap()
+            .copy(vec![src.clone()], &dest, errors.clone());
+        fs::set_permissions(src.join("locked"), Permissions::from_mode(0o755)).unwrap();
+
+        let err = r.expect_err("the walk error fails the copy");
+        assert!(!matches!(err.downcast_ref::<XcpError>(), Some(XcpError::FilesFailed(_))),
+                "{driver:?}: got {err}");
+        let errors = errors.0.lock().unwrap();
+        assert_eq!(errors.len(), 1, "{driver:?}: errors reported: {errors:?}");
+        assert_eq!(errors[0].0, None, "{driver:?}");
+    }
+}
+
+#[test]
+fn uncreatable_target_dir_is_reported_with_its_contents_skipped() {
+    for driver in drivers() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        for d in ["a", "b", "c"] {
+            fs::create_dir_all(src.join(d)).unwrap();
+            fs::write(src.join(d).join("f"), d).unwrap();
+        }
+        // A file where the target directory `b` would go.
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(dest.join("src")).unwrap();
+        fs::write(dest.join("src/b"), b"in the way").unwrap();
+
+        let errors = Arc::new(Errors::default());
+        let r = load_driver(driver, &config(true)).unwrap()
+            .copy(vec![src.clone()], &dest, errors.clone());
+
+        let err = r.expect_err("a failed directory fails the result");
+        assert!(matches!(err.downcast_ref::<XcpError>(), Some(XcpError::FilesFailed(1))),
+                "{driver:?}: expected FilesFailed(1), got {err}");
+        assert_eq!(fs::read(dest.join("src/a/f")).unwrap(), b"a", "{driver:?}");
+        assert_eq!(fs::read(dest.join("src/c/f")).unwrap(), b"c", "{driver:?}");
+        let errors = errors.0.lock().unwrap();
+        assert_eq!(errors.len(), 1, "{driver:?}: its contents are not tried: {errors:?}");
+        assert_eq!(errors[0].0, Some(src.join("b")), "{driver:?}");
+    }
+}
