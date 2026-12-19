@@ -170,7 +170,6 @@ fn unreadable_dir_is_reported_and_others_copied() {
 }
 
 #[test]
-#[ignore = "ParFile drops the walk count until parfile.rs adds it (#39)"]
 fn unreadable_dir_and_file_are_both_counted() {
     for driver in drivers() {
         let dir = TempDir::new().unwrap();

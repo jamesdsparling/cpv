@@ -25,7 +25,7 @@ use std::thread;
 
 use crate::config::Config;
 use crate::control::JobControl;
-use crate::drivers::{run_driver, run_operation, CopyDriver, Failures, FileCopied};
+use crate::drivers::{run_driver, run_operation, with_failed, CopyDriver, Failures, FileCopied};
 use crate::errors::Result;
 use crate::feedback::StatusUpdater;
 use crate::operations::{CopyHandle, Operation};
@@ -55,8 +55,8 @@ impl CopyDriver for Driver {
         // One worker per file: each copies whole files from the queue.
         let failures = Failures::new(&self.config);
         let worker = |work| copy_worker(work, &self.config, &stats, &control, &failures);
-        run_driver(sources, dest, &self.config, &stats, &control, self.config.num_workers(), worker)?;
-        failures.result()
+        let r = run_driver(sources, dest, &self.config, &stats, &control, self.config.num_workers(), worker);
+        with_failed(r, failures.failed())
     }
 }
 
