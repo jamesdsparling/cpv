@@ -288,10 +288,37 @@ fn delete_source(
         .filter_entry(|e| ignore_filter(e, &gitignore))
     {
         control.check()?;
-        let epath = entry?.into_path();
+        // The walker in operations.rs records a failure under the walked
+        // path or, with `dereference`, the canonical one: match both.
+        let is_failed = |p: &Path| !failed.is_empty() && p.ancestors().any(|a| failed.contains(a));
+        let epath = match entry {
+            Ok(e) => e.into_path(),
+            // The copy's walk failed here too (an unreadable directory):
+            // keep what lies below it and go on.
+            Err(e) if e.path().is_some_and(is_failed) => {
+                debug!("Keeping {:?}: its copy failed", e.path());
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         // As the walker in operations.rs: `from` is what was copied,
         // `epath` is what the move deletes.
-        let from = if config.dereference { epath.canonicalize()? } else { epath.clone() };
+        let from = if config.dereference {
+            match epath.canonicalize() {
+                Ok(p) => p,
+                Err(_) if is_failed(&epath) => {
+                    debug!("Keeping {epath:?}: its copy failed");
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            epath.clone()
+        };
+        if is_failed(&epath) || is_failed(&from) {
+            debug!("Keeping {epath:?}: its copy failed");
+            continue;
+        }
         let rel = epath.strip_prefix(source)?;
         let target = if empty_path(rel) { target_base.to_path_buf() } else { target_base.join(rel) };
         let meta = from.symlink_metadata()?;
@@ -310,10 +337,6 @@ fn delete_source(
         }
         if kept.contains(&from) {
             debug!("Keeping {epath:?}: destination kept by the conflict policy");
-            continue;
-        }
-        if !failed.is_empty() && from.ancestors().any(|a| failed.contains(a)) {
-            debug!("Keeping {epath:?}: its copy failed");
             continue;
         }
         if verified(&from, &meta, &target, verify, control)? {
@@ -846,6 +869,76 @@ mod tests {
             write(&a, &longer)?;
             assert!(same_contents(&a, &b, n as u64, &control)?, "both longer {n}");
         }
+        Ok(())
+    }
+
+    /// `n` directories `d<i>` under `src`, each holding one file.
+    fn many_dirs(src: &Path, n: usize) {
+        for i in 0..n {
+            create_dir_all(src.join(format!("d{i}"))).unwrap();
+            write(src.join(format!("d{i}/f")), format!("{i}")).unwrap();
+        }
+    }
+
+    #[test]
+    fn keep_going_delete_skips_unreadable_directory() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        for drv in drivers() {
+            let tmp = TempDir::new()?;
+            let src = tmp.path().join("src");
+            create_dir_all(src.join("locked"))?;
+            write(src.join("locked/x"), "x")?;
+            many_dirs(&src, 30);
+            fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o000))?;
+            if fs::read_dir(src.join("locked")).is_ok() {
+                eprintln!("skipped: unreadable directory is readable (root?)");
+                return Ok(());
+            }
+            let dest = tmp.path().join("dest");
+            create_dir_all(&dest)?;
+            let rec = Arc::new(Recorder::default());
+            let config = Config { keep_going: true, ..Config::default() };
+
+            let r = run(drv, config, vec![src.clone()], &dest, &rec, JobControl::new(), Verify::Contents, false);
+
+            fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o755))?;
+            let err = r.unwrap_err();
+            assert!(matches!(err.downcast_ref::<XcpError>(), Some(XcpError::FilesFailed(1))), "{drv:?}: {err}");
+            for i in 0..30 {
+                assert!(!src.join(format!("d{i}")).exists(), "{drv:?}: d{i} deleted");
+                assert_eq!(fs::read(dest.join(format!("src/d{i}/f")))?, format!("{i}").as_bytes());
+            }
+            assert!(src.join("locked/x").exists(), "{drv:?}: locked kept");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keep_going_dereference_delete_skips_dangling_link_via_linked_parent() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let real = tmp.path().join("real");
+        let src_real = real.join("src");
+        create_dir_all(&src_real)?;
+        many_dirs(&src_real, 3);
+        symlink("nowhere", src_real.join("dangling"))?;
+        // The source is named through a linked parent: the walked and the
+        // canonical paths differ.
+        symlink(&real, tmp.path().join("alias"))?;
+        let src = tmp.path().join("alias/src");
+        let dest = tmp.path().join("dest");
+        create_dir_all(&dest)?;
+        let rec = Arc::new(Recorder::default());
+        let config = Config { keep_going: true, dereference: true, ..Config::default() };
+
+        let r = run(Drivers::ParFile, config, vec![src.clone()], &dest, &rec, JobControl::new(), Verify::Contents, false);
+
+        let err = r.unwrap_err();
+        assert!(matches!(err.downcast_ref::<XcpError>(), Some(XcpError::FilesFailed(1))), "{err}");
+        assert_eq!(rec.errors().len(), 1, "only the dangling link: {:?}", rec.errors());
+        for i in 0..3 {
+            assert!(!src_real.join(format!("d{i}")).exists(), "d{i} deleted");
+        }
+        assert!(src_real.join("dangling").symlink_metadata().is_ok(), "dangling link kept");
         Ok(())
     }
 }
