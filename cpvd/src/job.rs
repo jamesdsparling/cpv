@@ -21,14 +21,12 @@ use libxcp::control::{JobControl, is_cancelled_error};
 use libxcp::drivers::{Drivers, load_driver};
 use libxcp::errors::{Result as XcpResult, XcpError};
 use libxcp::mover::move_with_control;
-use libxcp::feedback::{SkipReason, StatusUpdate, StatusUpdater};
+use libxcp::feedback::{ProgressCounts, ProgressTicker, SkipReason, StatusUpdate, StatusUpdater};
 use log::{error, info, warn};
 
 use crate::store::{Store, TARGET_FILE, Target, history_tail};
 use crate::time;
 
-/// How often a `progress` event is written while bytes move: the graph's `SAMPLE_INTERVAL`.
-pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 /// libxcp block size for daemon jobs: the granularity of progress, pause and cancel.
 pub const BLOCK_SIZE: u64 = 1024 * 1024;
 /// The window the reported speed is averaged over.
@@ -636,42 +634,36 @@ fn run_job(job: &Arc<Job>, control: JobControl) -> JobState {
     }
 }
 
-/// Accumulates libxcp's raw byte counts and writes them as `progress` every 50 ms.
+/// Records libxcp's updates as job events, with its raw byte counts batched by a
+/// [ProgressTicker] into `progress` events.
 struct Recorder {
     job: Arc<Job>,
-    /// Bytes libxcp reported copied.
-    bytes: u64,
-    total: u64,
-    files_done: u64,
+    started: Instant,
+    ticker: ProgressTicker,
     errors: u64,
-    last_tick: Instant,
-    /// Values of the last `progress` written.
-    written: (u64, u64, u64),
-    samples: VecDeque<(Instant, u64)>,
+    /// (time since `started`, bytes) of recent `progress` events, for the speed.
+    samples: VecDeque<(Duration, u64)>,
 }
 
 impl Recorder {
     fn new(job: Arc<Job>) -> Recorder {
         Recorder {
             job,
-            bytes: 0,
-            total: 0,
-            files_done: 0,
+            started: Instant::now(),
+            ticker: ProgressTicker::new(),
             errors: 0,
-            last_tick: Instant::now(),
-            written: (0, 0, 0),
             samples: VecDeque::new(),
         }
     }
 
     fn until_tick(&self) -> Duration {
-        PROGRESS_INTERVAL.saturating_sub(self.last_tick.elapsed())
+        self.ticker.until_tick(self.started.elapsed())
     }
 
     fn update(&mut self, update: StatusUpdate) {
+        self.ticker.apply(&update);
         match update {
-            StatusUpdate::Copied(n) => self.bytes += n,
-            StatusUpdate::Size(n) => self.total += n,
+            StatusUpdate::Copied(_) | StatusUpdate::Size(_) => {}
             StatusUpdate::ScanDone { files, bytes } => {
                 self.job.record(EventKind::ScanDone { files, bytes })
             }
@@ -679,7 +671,6 @@ impl Recorder {
                 self.job.record(EventKind::FileStart { path, size })
             }
             StatusUpdate::FileEnd { path, size, elapsed } => {
-                self.files_done += 1;
                 let elapsed_ms = elapsed.as_millis() as u64;
                 self.job.record(EventKind::FileEnd { path, size, elapsed_ms });
             }
@@ -701,30 +692,24 @@ impl Recorder {
         }
     }
 
-    /// Writes a `progress` event if the interval has passed (or `force`) and something changed.
+    /// Writes a `progress` event if the ticker says one is due.
     fn tick(&mut self, force: bool) {
-        if !force && self.last_tick.elapsed() < PROGRESS_INTERVAL {
+        self.tick_at(self.started.elapsed(), force);
+    }
+
+    fn tick_at(&mut self, now: Duration, force: bool) {
+        let Some(ProgressCounts { bytes, total, files_done }) = self.ticker.tick(now, force) else {
             return;
-        }
-        let now = Instant::now();
-        self.last_tick = now;
-        let bytes = self.bytes;
-        let values = (bytes, self.total, self.files_done);
-        if values == self.written {
-            return;
-        }
-        self.written = values;
+        };
         self.samples.push_back((now, bytes));
-        while self.samples.len() > 2
-            && now.duration_since(self.samples[0].0) > SPEED_WINDOW
-        {
+        while self.samples.len() > 2 && now - self.samples[0].0 > SPEED_WINDOW {
             self.samples.pop_front();
         }
         let speed = self.samples.front().and_then(|&(t0, b0)| {
-            let dt = now.duration_since(t0).as_secs_f64();
+            let dt = (now - t0).as_secs_f64();
             (dt > 0.0).then(|| ((bytes - b0) as f64 / dt) as u64)
         });
-        self.job.record_progress(bytes, self.total, self.files_done, speed);
+        self.job.record_progress(bytes, total, files_done, speed);
     }
 }
 
@@ -834,6 +819,31 @@ mod tests {
         assert_eq!((s.bytes_done, s.files_done), (10, 1));
         assert_eq!((s.files_total, s.bytes_total), (Some(2), Some(20)));
         assert_eq!((s.skipped, s.errors), (1, 1));
+    }
+
+    /// The recorder writes `file_end` before the `progress` that counts it, and `progress`
+    /// only when the ticker says one is due.
+    #[test]
+    fn recorder_writes_file_end_then_progress() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let job = Job::create(&store, JobId::new(20261219, 1), test_spec(), 0).unwrap();
+        job.begin_run(JobControl::new(), false);
+        let sub = job.subscribe().unwrap().live.unwrap();
+        sub.rx.try_iter().for_each(drop);
+        let mut rec = Recorder::new(job.clone());
+        let ms = Duration::from_millis;
+        rec.update(StatusUpdate::Size(10));
+        rec.update(StatusUpdate::Copied(10));
+        rec.tick_at(ms(10), false);
+        rec.update(StatusUpdate::FileEnd { path: "/a/x".into(), size: 10, elapsed: ms(5) });
+        rec.tick_at(ms(60), false);
+        rec.tick_at(ms(200), true);
+        let kinds: Vec<_> = sub.rx.try_iter().map(|ev| ev.kind).collect();
+        assert_eq!(kinds, [
+            EventKind::FileEnd { path: "/a/x".into(), size: 10, elapsed_ms: 5 },
+            EventKind::Progress { bytes: 10, total: 10, files_done: 1 },
+        ]);
     }
 
     /// A subscriber that never reads is dropped once its queue fills; one that reads keeps

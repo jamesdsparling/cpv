@@ -20,8 +20,8 @@
 //! milliseconds since the job started, the same stream `cpvd` writes as a job's history
 //! (`design/daemon.md`, "Event format"). Replaying a history therefore draws the graph exactly as
 //! it was drawn live. The in-process copy reaches a view through a [`Feed`], which turns libxcp's
-//! raw byte counts into that stream the way the daemon does: one cumulative `progress` event at
-//! most every [`PROGRESS_INTERVAL`].
+//! raw byte counts into that stream with the daemon's [`ProgressTicker`]: one cumulative
+//! `progress` event at most every [`PROGRESS_INTERVAL`].
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -32,11 +32,12 @@ use crate::graph::GraphBar;
 use crate::options::Opts;
 
 use libxcp::errors::Result;
+use libxcp::feedback::{ProgressCounts, ProgressTicker};
 use terminal_size::Width;
 
 /// How often a [`Feed`] sends a `progress` event while bytes move: the daemon's interval and the
 /// graph's sample interval, so a live view samples what a replay samples.
-pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+pub use libxcp::feedback::PROGRESS_INTERVAL;
 
 /// One event of a job, as the displays consume it. The display-relevant kinds of `cpv-proto`'s
 /// `EventKind`; a client maps those onto these and skips the rest.
@@ -113,12 +114,7 @@ pub trait ProgressBar {
 }
 
 struct FeedState {
-    bytes: u64,
-    total: u64,
-    files_done: u64,
-    last_tick: Duration,
-    /// Values of the last `Progress` sent.
-    written: (u64, u64, u64),
+    ticker: ProgressTicker,
     ended: bool,
 }
 
@@ -134,14 +130,7 @@ impl Feed {
         Feed {
             view,
             started: Instant::now(),
-            state: Mutex::new(FeedState {
-                bytes: 0,
-                total: 0,
-                files_done: 0,
-                last_tick: Duration::ZERO,
-                written: (0, 0, 0),
-                ended: false,
-            }),
+            state: Mutex::new(FeedState { ticker: ProgressTicker::new(), ended: false }),
         }
     }
 
@@ -149,24 +138,20 @@ impl Feed {
         self.started.elapsed()
     }
 
-    /// Applies `f` to the counters, then sends `Progress` if the interval has passed (or
-    /// `force`) and something changed.
-    fn update(&self, t: Duration, force: bool, f: impl FnOnce(&mut FeedState)) {
+    /// Applies `f` to the counters, then sends `Progress` if the ticker says one is due.
+    fn update(&self, t: Duration, force: bool, f: impl FnOnce(&mut ProgressTicker)) {
         let Ok(mut st) = self.state.lock() else {
             return;
         };
-        f(&mut st);
-        if st.ended || (!force && t.saturating_sub(st.last_tick) < PROGRESS_INTERVAL) {
+        f(&mut st.ticker);
+        if st.ended {
             return;
         }
-        st.last_tick = t;
-        let now = (st.bytes, st.total, st.files_done);
-        if now == st.written {
+        let Some(ProgressCounts { bytes, total, files_done }) = st.ticker.tick(t, force) else {
             return;
-        }
-        st.written = now;
+        };
         drop(st);
-        self.view.apply(t, &Event::Progress { bytes: now.0, total: now.1, files_done: now.2 });
+        self.view.apply(t, &Event::Progress { bytes, total, files_done });
     }
 
     fn send(&self, t: Duration, ev: Event) {
@@ -174,17 +159,17 @@ impl Feed {
     }
 
     fn inc_at(&self, t: Duration, n: u64) {
-        self.update(t, false, |st| st.bytes += n);
+        self.update(t, false, |tk| tk.copied(n));
     }
 
     fn inc_size_at(&self, t: Duration, n: u64) {
-        self.update(t, false, |st| st.total += n);
+        self.update(t, false, |tk| tk.size(n));
     }
 
     fn file_end_at(&self, t: Duration, path: &Path, size: u64, elapsed: Duration) {
         // As the daemon writes them: `file_end` first, then a `progress` counting it.
         self.send(t, Event::FileEnd { path: path.to_path_buf(), size, elapsed });
-        self.update(t, false, |st| st.files_done += 1);
+        self.update(t, false, |tk| tk.file_done());
     }
 
     fn end_at(&self, t: Duration) {
@@ -214,7 +199,7 @@ impl ProgressBar for Feed {
     }
 
     fn set_size(&self, size: u64) {
-        self.update(self.now(), false, |st| st.total = size);
+        self.update(self.now(), false, |tk| tk.set_total(size));
     }
 
     fn inc_size(&self, size: u64) {
@@ -321,30 +306,6 @@ mod tests {
 
     fn progress(bytes: u64, total: u64, files_done: u64) -> Event {
         Event::Progress { bytes, total, files_done }
-    }
-
-    #[test]
-    fn feed_sends_cumulative_progress_at_most_every_interval() {
-        let rec = Recording::default();
-        let feed = Feed::new(Box::new(rec.clone()));
-        feed.inc_size_at(ms(10), 1000);
-        feed.inc_at(ms(20), 100);
-        feed.inc_at(ms(50), 100);
-        feed.inc_at(ms(70), 100);
-        feed.inc_at(ms(100), 100);
-        feed.inc_at(ms(120), 100);
-        let got = rec.0.lock().unwrap().clone();
-        assert_eq!(got, vec![(ms(50), progress(200, 1000, 0)), (ms(100), progress(400, 1000, 0))]);
-    }
-
-    #[test]
-    fn feed_skips_unchanged_progress() {
-        let rec = Recording::default();
-        let feed = Feed::new(Box::new(rec.clone()));
-        feed.inc_at(ms(60), 5);
-        feed.inc_at(ms(120), 0);
-        let got = rec.0.lock().unwrap().clone();
-        assert_eq!(got, vec![(ms(60), progress(5, 0, 0))]);
     }
 
     #[test]

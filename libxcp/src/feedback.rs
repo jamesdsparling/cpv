@@ -157,3 +157,147 @@ impl StatusUpdater for NoopUpdater {
         Ok(())
     }
 }
+
+/// How often a progress stream carries a `progress` event while bytes move. cpvd writes job
+/// histories at this cadence and the CLI's in-process copy feeds its views at it, so a graph
+/// drawn live samples what a replayed one does.
+pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Cumulative counts carried by a `progress` event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProgressCounts {
+    /// Bytes copied so far.
+    pub bytes: u64,
+    /// Bytes known to need copying so far.
+    pub total: u64,
+    /// Files finished so far.
+    pub files_done: u64,
+}
+
+/// Turns raw [StatusUpdate]s into a stream of cumulative [ProgressCounts], at most one every
+/// [PROGRESS_INTERVAL] and only when something changed.
+///
+/// Times are durations since the stream started. The caller sends the other events
+/// (`file_end`, ...) as they come and asks [tick](Self::tick) after each one, so a `file_end`
+/// always comes before the first `progress` that counts it.
+#[derive(Debug, Default)]
+pub struct ProgressTicker {
+    counts: ProgressCounts,
+    last_tick: Duration,
+    /// The counts of the last tick that returned some.
+    written: ProgressCounts,
+}
+
+impl ProgressTicker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Counts a `Copied`, `Size` or `FileEnd` update; ignores the others.
+    pub fn apply(&mut self, update: &StatusUpdate) {
+        match update {
+            StatusUpdate::Copied(n) => self.copied(*n),
+            StatusUpdate::Size(n) => self.size(*n),
+            StatusUpdate::FileEnd { .. } => self.file_done(),
+            _ => {}
+        }
+    }
+
+    /// Counts `n` more bytes copied.
+    pub fn copied(&mut self, n: u64) {
+        self.counts.bytes += n;
+    }
+
+    /// Counts `n` more bytes to copy.
+    pub fn size(&mut self, n: u64) {
+        self.counts.total += n;
+    }
+
+    /// Replaces the total, for a caller that knows it outright.
+    pub fn set_total(&mut self, total: u64) {
+        self.counts.total = total;
+    }
+
+    /// Counts one more file finished.
+    pub fn file_done(&mut self) {
+        self.counts.files_done += 1;
+    }
+
+    /// The counts so far, sent or not.
+    pub fn counts(&self) -> ProgressCounts {
+        self.counts
+    }
+
+    /// How long after `now` the next tick is due.
+    pub fn until_tick(&self, now: Duration) -> Duration {
+        PROGRESS_INTERVAL.saturating_sub(now.saturating_sub(self.last_tick))
+    }
+
+    /// The counts to send at `now`: `None` when the interval since the last tick hasn't passed
+    /// (unless `force`) or nothing changed since the last counts returned.
+    pub fn tick(&mut self, now: Duration, force: bool) -> Option<ProgressCounts> {
+        if !force && now.saturating_sub(self.last_tick) < PROGRESS_INTERVAL {
+            return None;
+        }
+        self.last_tick = now;
+        if self.counts == self.written {
+            return None;
+        }
+        self.written = self.counts;
+        Some(self.counts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn counts(bytes: u64, total: u64, files_done: u64) -> Option<ProgressCounts> {
+        Some(ProgressCounts { bytes, total, files_done })
+    }
+
+    #[test]
+    fn ticker_sends_cumulative_progress_at_most_every_interval() {
+        let mut t = ProgressTicker::new();
+        let mut got = Vec::new();
+        let mut step = |at: u64, u: StatusUpdate| {
+            t.apply(&u);
+            if let Some(c) = t.tick(ms(at), false) {
+                got.push((ms(at), c));
+            }
+        };
+        step(10, StatusUpdate::Size(1000));
+        step(20, StatusUpdate::Copied(100));
+        step(50, StatusUpdate::Copied(100));
+        step(70, StatusUpdate::Copied(100));
+        step(100, StatusUpdate::Copied(100));
+        step(120, StatusUpdate::Copied(100));
+        let got: Vec<_> = got.into_iter().map(|(at, c)| (at, Some(c))).collect();
+        assert_eq!(got, [(ms(50), counts(200, 1000, 0)), (ms(100), counts(400, 1000, 0))]);
+    }
+
+    #[test]
+    fn ticker_skips_unchanged_progress() {
+        let mut t = ProgressTicker::new();
+        t.copied(5);
+        assert_eq!(t.tick(ms(60), false), counts(5, 0, 0));
+        t.copied(0);
+        assert_eq!(t.tick(ms(120), false), None);
+        assert_eq!(t.tick(ms(130), true), None, "forced, but nothing changed");
+    }
+
+    #[test]
+    fn ticker_counts_file_ends_and_forces() {
+        let mut t = ProgressTicker::new();
+        t.apply(&StatusUpdate::FileEnd { path: "/a".into(), size: 1, elapsed: ms(1) });
+        t.apply(&StatusUpdate::ScanDone { files: 9, bytes: 9 });
+        assert_eq!(t.until_tick(ms(10)), ms(40));
+        assert_eq!(t.tick(ms(10), false), None);
+        assert_eq!(t.tick(ms(10), true), counts(0, 0, 1));
+        assert_eq!(t.until_tick(ms(70)), Duration::ZERO);
+    }
+}
