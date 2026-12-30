@@ -1,10 +1,10 @@
 # Daemonised copies: existing transfer daemon or own `cpvd`
 
-Status: proposal for #1, awaiting James's approval. No code has changed.
+Status: accepted and built. This is the original proposal, so details may differ from the code.
 
 ## Goal
 
-Other programs start copies and moves. The first is the Nautilus extension in `~/doc/dev/nautilus-up`,
+Other programs start copies and moves. The first is the Nautilus extension,
 which only flags a new operation. The copies must keep running after the program that started them
 exits. cpv lists the jobs, attaches to them and draws the progress bar and the speed-against-progress
 graph (`src/graph.rs`), locally or over ssh. As with transmission, a daemon owns the jobs and clients
@@ -22,15 +22,15 @@ What the graph needs from a back end, judged against the `StatusUpdate` events c
 
 ## Constraints on this machine
 
-- **Linger is off**: `loginctl show-user james -p Linger` gives `Linger=no` (checked 2026-12-08). A
+- **Linger is off**: `loginctl show-user <name> -p Linger` gives `Linger=no` (checked 2026-12-08). A
   `systemd --user` service, which is what any option below runs as, is stopped at logout, and so are
-  the copies it is running. For copies to survive logout James has to set
-  `users.users.james.linger = true;` in `/etc/nixos` (a system change; James decided on 2026-12-08 to enable it). Without it,
+  the copies it is running. For copies to survive logout the maintainer has to set
+  `users.users.<name>.linger = true;` in `/etc/nixos` (a system change; the maintainer decided on 2026-12-08 to enable it). Without it,
   jobs still survive Nautilus or the terminal closing, but not logout.
 - **Impermanence**: `/` and most of `$HOME` are wiped on boot. Daemon state and job history go under
   `~/.cache/cpv/` (persisted). The socket goes in `$XDG_RUNTIME_DIR` (tmpfs, which is right for a
   socket).
-- **Nautilus shows no progress for its own copies** (checked in nautilus-up). Only jobs started
+- **Nautilus shows no progress for its own copies** (checked in the extension). Only jobs started
   through the daemon are visible to cpv.
 
 ## 1. Survey of existing tools
@@ -277,34 +277,12 @@ not running. It prints the job id (or JSON with `--json`) and exits in milliseco
 never blocked and can show "queued as job 20261208-0007". The extension could equally write the
 `start` request to the socket itself with Python's `socket` module; going through `cpv start` keeps
 the protocol in one place. How the extension offers the action (context-menu items "Copy with cpv"
-and "Move with cpv" to a chosen folder, or catching paste) is a nautilus-up issue, not a cpv one.
+and "Move with cpv" to a chosen folder, or catching paste) is a matter for the extension, not for cpv.
 
-### Follow-up issues
-
-Where two issues own a common path (`libxcp/`, `src/options.rs`, `Cargo.toml`, `Cargo.lock`), the
-later one depends on the earlier, so they never run at the same time; the `depends` column below
-already orders every such pair. Issues with disjoint paths and no dependency (A and D, then F
-alongside E) can run in parallel. New crates are registered in the root `Cargo.toml` workspace
-`members` by the issue that creates them, which therefore also owns `Cargo.toml` and `Cargo.lock`.
-
-| # | Title | owns | depends |
-|---|---|---|---|
-| A | libxcp: job control (cancel and pause) checked per block, partial file removed on cancel; additive `copy_with_control`, `copy()` unchanged | `libxcp/` | - |
-| B | libxcp: conflict policy enum and `Skipped` event; `--no-clobber` maps to `Abort` | `libxcp/`, `src/options.rs` | A |
-| C | libxcp: move mode (same-device rename, else copy then delete sources after success, optional verify) | `libxcp/`, `libfs/` | B |
-| D | Protocol crate `cpv-proto`: versioned requests, replies and events (serde), history reader/writer; adds it to workspace `members` | `cpv-proto/`, `Cargo.toml`, `Cargo.lock` | - |
-| E | `cpvd`: socket server, job manager and queue per device, history and `job.json` in `~/.cache/cpv`, interrupted-job handling; adds it to workspace `members` | `cpvd/`, `Cargo.toml`, `Cargo.lock` | A, D |
-| F | Graph and bar fed from an event stream (replayable), separate from the in-process copy | `src/graph.rs`, `src/progress.rs` | D |
-| G | `cpv start/jobs/attach/pause/resume/cancel/forget` subcommands, `start` defaulting to `--conflict skip`; root package depends on `cpv-proto` | `src/main.rs`, `src/options.rs`, `src/client.rs`, `Cargo.toml`, `Cargo.lock` | B, D, E, F |
-| H | Packaging: flake package for cpvd, `cpvd.service` + `cpvd.socket` user units, home-manager snippet | `flake.nix`, `contrib/systemd/` | E |
-| I | Move support in cpvd and `cpv start --move` | `cpvd/`, `src/options.rs`, `src/client.rs` | C, E, G |
-| - | (nautilus-up repo) "Copy/Move with cpv" actions calling `cpv start` | that repo | G, H |
-| - | (James, `/etc/nixos`) set `users.users.james.linger = true` so jobs survive logout (decided) | - | H |
-
-## Decisions (James, 2026-12-08)
+## Decisions (the maintainer, 2026-12-08)
 
 1. Build our own `cpvd` on libxcp, not a front end to rclone rcd.
-2. Enable linger (`users.users.james.linger = true`) so copies survive logout. James makes this
+2. Enable linger (`users.users.<name>.linger = true`) so copies survive logout. The maintainer makes this
    change in `/etc/nixos` himself.
 3. Transport: a unix socket with JSON lines, not D-Bus.
 4. Default conflict policy for jobs started from Nautilus (and `cpv start` without `--conflict`):

@@ -1,8 +1,8 @@
 # Home Manager module for cpvd: the user socket and service units, started on first connection.
 #
-#   inputs.cpv.url = "path:/home/james/doc/dev/cpv";   # or a git URL
-#   home-manager.users.james.imports = [ inputs.cpv.homeManagerModules.default ];
-#   home-manager.users.james.services.cpvd.enable = true;
+#   inputs.cpv.url = "github:jamesdsparling/cpv";
+#   home-manager.users.<name>.imports = [ inputs.cpv.homeManagerModules.default ];
+#   home-manager.users.<name>.services.cpvd.enable = true;
 #
 # The units are the package's copies of contrib/systemd/cpvd.{socket,service} (one source); extraArgs go into a
 # drop-in that replaces ExecStart. Copies survive logout only with linger on (users.users.<name>.linger = true, a

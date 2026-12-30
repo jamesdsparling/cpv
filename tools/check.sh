@@ -3,7 +3,7 @@
 # Exit non-zero on failure.
 set -e
 cd "$(dirname "$0")/.."
-team lint
+if [ -f .claude/team.conf ]; then team lint; fi
 nix develop -c cargo build --workspace --all-targets
 nix develop -c cargo test --workspace
 nix flake check
